@@ -263,20 +263,26 @@ def test_failed_session_names_its_cause_and_finishes_closing(monkeypatch):
     assert 'microphone stream fell behind' in log.error.call_args.args[0]
 
 
-def test_wave_accepts_only_empty_arguments_and_preserves_pending_destination():
+def test_voice_cannot_request_a_wave():
     commands = VoiceCommands()
     events = LiveEvents(commands)
+    [tool] = voice.SESSION['delegation']['responses']['tools']
+    assert tool['name'] == 'walk_to'
+    assert tool['parameters']['properties']['action']['enum'] == ['go', 'stop']
     events.handle(delegation(1))
-    assert commands.submit(1, args('go', 'red chair')) == 'accepted'
-    events.handle(delegation(2))
-    result, _ = events.handle(call(2, 'invalid', '{"model":"policy_dance0.onnx"}', 'wave'))
-    assert json.loads(result['item']['output'])['status'] == 'invalid arguments'
-    request = call(2, 'hello', '{}', 'wave')
-    events.handle(request)
-    assert events.handle(request) == []
-    assert commands.get() == Command('go_and_wave', 'red chair', 2)
-    commands.submit(3, args('stop'))
-    assert commands.submit(2, '{}', 'wave') == 'superseded'
+    for call_id, arguments, name in [('a', '{}', 'wave'), ('b', args('go_and_wave', 'chair'), 'walk_to'),
+                                     ('c', args('wave'), 'walk_to')]:
+        result, _ = events.handle(call(1, call_id, arguments, name))
+        assert json.loads(result['item']['output'])['status'] != 'accepted'
+    assert commands.get() is None
+
+
+def enqueue(commands, action, target='', offset=0):
+    """Hand command_loop a wave command, which voice no longer offers."""
+    with commands.condition:
+        commands.latest = offset
+        commands.pending = Command(action, target, offset)
+        commands.condition.notify()
 
 
 @pytest.mark.parametrize('compound', [False, True])
@@ -287,12 +293,12 @@ def test_wave_is_conditional_on_arrival(compound, arrival):
     trace = []
     node.publish_zero.side_effect = lambda **kwargs: trace.append('zero')
     node.start_wave.side_effect = lambda: trace.append('wave') or 'wave started'
-    commands.submit(1, args('go_and_wave' if compound else 'go', 'chair'))
+    enqueue(commands, 'go_and_wave' if compound else 'go', 'chair', 1)
 
     def walk(target, poll):
         trace.append(target)
         if not compound:
-            commands.submit(2, '{}', 'wave')
+            enqueue(commands, 'wave', offset=2)
             assert poll() is None
         return 0 if arrival else 1
 
@@ -311,7 +317,7 @@ def test_wave_is_conditional_on_arrival(compound, arrival):
 @pytest.mark.parametrize('replacement', ['stop', 'go'])
 def test_replacement_during_arrival_cleanup_discards_greeting(replacement):
     commands = VoiceCommands()
-    commands.submit(1, args('go_and_wave', 'chair'))
+    enqueue(commands, 'go_and_wave', 'chair', 1)
     node = Mock()
     node.run.return_value = 0
 
@@ -334,7 +340,7 @@ def test_replacement_during_arrival_cleanup_discards_greeting(replacement):
 
 def test_standalone_wave_and_stop_do_not_start_a_walk():
     commands = VoiceCommands()
-    commands.submit(1, '{}', 'wave')
+    enqueue(commands, 'wave', offset=1)
     node = Mock()
     node.start_wave.return_value = 'wave started'
     outcomes = []
@@ -358,7 +364,7 @@ def test_camera_failure_discards_wave_received_while_stopping():
     commands.submit(1, args('go', 'chair'))
     node = Mock()
     node.run.side_effect = RuntimeError('camera disconnected')
-    node.publish_zero.side_effect = lambda **_: commands.submit(2, '{}', 'wave')
+    node.publish_zero.side_effect = lambda **_: enqueue(commands, 'wave', offset=2)
     outcomes = []
 
     def report(command, status):

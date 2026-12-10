@@ -1,6 +1,6 @@
 # Noina (น้อยหน่า)
 
-Noina gives the RoboParty RPO humanoid real-time voice conversation and spoken walking, stopping, and hand-wave greetings. This fork of [RoboParty's deployment framework](https://github.com/Roboparty/roboparty_deploy) adds `er_goto` for the RDK X5. GPT-Live (`gpt-live-1.1`) handles conversation and delegates explicit movement requests to `walk_to` and `wave`. GPT-6.2 Astra locates the requested object in a RealSense image, and the local ROS 2 node uses aligned depth to publish velocity commands. Voice mode listens while the session is running.
+Noina gives the RoboParty RPO humanoid real-time voice conversation and spoken walking and stopping. This fork of [RoboParty's deployment framework](https://github.com/Roboparty/roboparty_deploy) adds `er_goto` for the RDK X5. GPT-Live (`gpt-live-1.1`) handles conversation and delegates explicit movement requests to `walk_to`. GPT-6.2 Astra locates the requested object in a RealSense image, and the local ROS 2 node uses aligned depth to publish velocity commands. Voice mode listens while the session is running.
 
 [Run guide](https://noina-run-guide.royallake19.chatgpt.site) · [中文](README_CN.md) · [License](LICENSE)
 
@@ -51,7 +51,7 @@ ros2 topic echo /cmd_vel_test --qos-reliability best_effort
 1. Ask an ordinary question, then interrupt Noina's reply. Confirm you hear a response and the velocity topic stays quiet.
 2. Place a red chair in view and say “Walk to the red chair.” Check that movement commands appear. Give a different destination and look for a zero command before the new pursuit.
 3. During pursuit, say “Stop walking.” Check for zero velocity followed by silence on the topic.
-4. Say “Wave.” Look for `Dry run: would play policy_wave.onnx` in the voice terminal. Try “Walk to the chair and say hi to it.” Move the camera to simulate arrival and check that the wave is logged only after arrival.
+4. Say “Walk to the chair.” Check the voice log for a `walk_to` call with action `go`. Say “Wave” and check that Noina declines without a tool call.
 
 Microphone audio goes to OpenAI while voice mode runs. Astra receives the requested target and camera frames used to locate it.
 
@@ -75,7 +75,7 @@ Stop the dry run and its topic monitor with **Ctrl+C**. Confirm manual walking a
 
    The launcher starts or reuses the RGB-D camera. Wait for **GPT-Live is listening** and confirm the robot is stable. Press **Y** once to hand control to `/cmd_vel`. The inference log should say `Controlled by /cmd_vel`.
 
-3. **Try a command.** “Wave” or “Dance” plays one hand wave with `policy_wave.onnx` and `wave.npz`, then returns to walking mode. “Walk to the red chair and say hi to it” queues the wave until arrival (about 0.5 m away). “Stop walking” cancels the walk, a queued greeting, or an active voice wave. A replacement destination discards the old greeting.
+3. **Try a command.** “Walk to the red chair” walks until about 0.5 m away. Voice waving is off: Noina declines “Wave” or “Dance” and greets in words only. “Stop walking” cancels the walk. A new destination replaces the old one.
 
 **Keep the gamepad in hand.** During voice control, **Y** takes control back and **B** pauses inference. A spoken stop depends on microphone, network, and model latency. If the voice node dies mid-walk, inference can retain the last velocity command.
 

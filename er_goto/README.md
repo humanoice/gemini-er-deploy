@@ -57,7 +57,7 @@ python3 -m sounddevice
 ./tools/start_er_goto.sh --voice --dry-run
 ```
 
-The launcher selects a duplex device named reSpeaker or XVF3800. If discovery is ambiguous, set `RESPEAKER_DEVICE` to the exact index from `python3 -m sounddevice`. Once the log says GPT-Live is listening, speak naturally. GPT-Live handles the language, including switches during conversation. Microphone audio goes to OpenAI for the duration of the session. GPT-Live delegates explicit movement requests to a Responses backend with the `walk_to` and `wave` tools. Astra receives camera frames and the requested target. [GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation)
+The launcher selects a duplex device named reSpeaker or XVF3800. If discovery is ambiguous, set `RESPEAKER_DEVICE` to the exact index from `python3 -m sounddevice`. Once the log says GPT-Live is listening, speak naturally. GPT-Live handles the language, including switches during conversation. Microphone audio goes to OpenAI for the duration of the session. GPT-Live delegates explicit movement requests to a Responses backend with the `walk_to` tool. Astra receives camera frames and the requested target. [GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation)
 
 With the robot off and the camera running, check the following on `/cmd_vel_test`:
 
@@ -65,7 +65,7 @@ With the robot off and the camera running, check the following on `/cmd_vel_test
 2. Ask Noina to walk to the red chair in your language. While it is pursuing, ask for a different destination. Check for zero velocity before it looks for the replacement.
 3. Ask Noina to stop walking during pursuit and while Astra is processing an image. Verify zero velocity followed by silence on the topic. Time the spoken command to the first zero separately from the locally accepted stop to the first zero (one control tick during pursuit).
 4. Unplug the mic or disconnect the network mid-walk. After the failure is detected the node publishes zero and exits. Restart the script and verify it waits for a fresh spoken command.
-5. Say “Wave” or “Dance.” Check the voice log for `Dry run: would play policy_wave.onnx`. Try “Walk to the chair and greet it” or ask “Say hi to it” during the walk. Simulate arrival by bringing the camera to the configured stopping distance. A stopped or failed walk discards its greeting.
+5. Say “Walk to the chair.” Simulate arrival by bringing the camera to the configured stopping distance. Voice waving is off, so `policy_wave.onnx` is never requested.
 
 On the live RPO, `/inference_node/wave` (`std_srvs/srv/SetBool`) starts one hand wave on `true` and cancels a voice wave on `false`. The launcher patches the pinned inference sources before building. Inference selects `policy_wave.onnx` by name, plays `wave.npz` once, then switches back to walking. **Y** takes back control and **B** pauses inference during a voice wave.
 
