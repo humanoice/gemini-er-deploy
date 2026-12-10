@@ -100,7 +100,10 @@ class VisionPointer:
         if not api_key:
             raise VisionFatalError('OPENAI_API_KEY is not set (see .env.example)')
 
-        self._client = openai.OpenAI(api_key=api_key, timeout=timeout, max_retries=retries)
+        # No brotli: the SDK's HTTP client needs brotli >= 1.2.0 to decode it and the X5's
+        # system python3-brotli is 1.0.9, which fails with a TypeError on every answer.
+        self._client = openai.OpenAI(api_key=api_key, timeout=timeout, max_retries=retries,
+                                     default_headers={'Accept-Encoding': 'gzip, deflate'})
         self._openai = openai
         self._model = model
         self._reasoning_effort = reasoning_effort

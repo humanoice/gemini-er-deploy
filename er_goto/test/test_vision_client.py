@@ -17,7 +17,8 @@ def test_camera_request_uses_astra_fast_medium():
         create.return_value.output_text = '[{"point": [200, 750], "label": "chair"}]'
         points, _ = VisionPointer(api_key='test').point(b'JPEG', 'blue chair')
 
-    sdk.assert_called_once_with(api_key='test', timeout=15.0, max_retries=1)
+    sdk.assert_called_once_with(api_key='test', timeout=15.0, max_retries=1,
+                                default_headers={'Accept-Encoding': 'gzip, deflate'})
     params = create.call_args.kwargs
     assert params['model'] == 'gpt-6.2-astra'
     assert params['service_tier'] == 'fast'
@@ -31,8 +32,11 @@ def test_camera_request_uses_astra_fast_medium():
 @pytest.mark.parametrize(('status', 'expected'), [(401, VisionFatalError), (429, VisionError),
                                                   (503, VisionError)])
 def test_camera_http_failure_reaches_navigation(status, expected, monkeypatch):
+    encodings = []
+
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            encodings.append(self.headers['Accept-Encoding'])
             self.send_error(status)
 
     with HTTPServer(('127.0.0.1', 0), Handler) as server:
@@ -45,6 +49,7 @@ def test_camera_http_failure_reaches_navigation(status, expected, monkeypatch):
                 VisionPointer(api_key='test', retries=0).point(b'JPEG', 'chair')
         finally:
             handler.join()
+    assert encodings == ['gzip, deflate']  # the X5's old brotli cannot decode an answer
 
 
 def test_incomplete_camera_response_cannot_produce_a_fix():
