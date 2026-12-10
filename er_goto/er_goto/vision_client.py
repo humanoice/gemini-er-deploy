@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""OpenAI image pointing and normalized point parsing."""
+"""OpenAI image pointing, questions about an image, and normalized point parsing."""
 
 import base64
 import json
@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 DEFAULT_MODEL = 'gpt-6.2-astra'
 DEFAULT_REASONING_EFFORT = 'medium'
+DEFAULT_ASK_REASONING_EFFORT = 'medium'
 DEFAULT_SERVICE_TIER = 'fast'
 
 PROMPT_TEMPLATE = (
@@ -16,6 +17,13 @@ PROMPT_TEMPLATE = (
     'Answer as JSON: [{{"point": [y, x], "label": "<name>"}}]. '
     'Normalize y from top to bottom and x from left to right, each from 0 to 1000. '
     'If several match, put the best match first. If none is visible, answer [].'
+)
+
+ASK_TEMPLATE = (
+    'This picture is what a robot sees through its camera right now. Answer the question about '
+    'it in one or two short sentences for the robot to say aloud, from the picture only. '
+    'When asked whether something is visible, begin with yes or no. '
+    'If the picture does not show enough to tell, say so. Question: {question}'
 )
 
 _FENCE = re.compile(r'```(?:json)?\s*(.*?)\s*```', re.DOTALL)
@@ -87,10 +95,11 @@ def point_to_pixel(point, width, height):
 
 
 class VisionPointer:
-    """Locate a target in a JPEG using the OpenAI Responses API."""
+    """Locate a target in a JPEG, or answer a question about it, using the OpenAI Responses API."""
 
     def __init__(self, model=DEFAULT_MODEL, reasoning_effort=DEFAULT_REASONING_EFFORT,
-                 service_tier=DEFAULT_SERVICE_TIER, timeout=15.0, retries=1, api_key=None):
+                 service_tier=DEFAULT_SERVICE_TIER, timeout=15.0, retries=1, api_key=None,
+                 ask_reasoning_effort=DEFAULT_ASK_REASONING_EFFORT):
         try:
             import openai
         except ImportError as exc:
@@ -107,19 +116,34 @@ class VisionPointer:
         self._openai = openai
         self._model = model
         self._reasoning_effort = reasoning_effort
+        self._ask_reasoning_effort = ask_reasoning_effort
         self._service_tier = service_tier
 
     def point(self, jpeg_bytes, target):
         """Return (points, raw_text), with an empty list when the target is absent."""
+        text = self._request(jpeg_bytes, PROMPT_TEMPLATE.format(target=target),
+                             self._reasoning_effort)
+        return parse_points(text), text
+
+    def ask(self, jpeg_bytes, question):
+        """Return a short answer to a question about the picture."""
+        text = self._request(jpeg_bytes, ASK_TEMPLATE.format(question=question),
+                             self._ask_reasoning_effort)
+        if not text or not text.strip():
+            raise VisionError('OpenAI answered with no text')
+        return text.strip()
+
+    def _request(self, jpeg_bytes, prompt, reasoning_effort):
+        """The model's text answer to prompt about the picture."""
         jpeg = base64.b64encode(jpeg_bytes).decode('ascii')
         try:
             response = self._client.responses.create(
                 model=self._model,
                 service_tier=self._service_tier,
-                reasoning={'effort': self._reasoning_effort},
+                reasoning={'effort': reasoning_effort},
                 store=False,
                 input=[{'role': 'user', 'content': [
-                    {'type': 'input_text', 'text': PROMPT_TEMPLATE.format(target=target)},
+                    {'type': 'input_text', 'text': prompt},
                     {'type': 'input_image', 'image_url': f'data:image/jpeg;base64,{jpeg}'},
                 ]}],
             )
@@ -132,5 +156,4 @@ class VisionPointer:
 
         if response.status != 'completed':
             raise VisionError(f'OpenAI response status: {response.status}')
-        text = response.output_text
-        return parse_points(text), text
+        return response.output_text

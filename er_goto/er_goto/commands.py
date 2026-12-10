@@ -61,6 +61,26 @@ def _walk(node, command, get_command, report):
     report(greeting or command, status)
 
 
+def _find(node, command, get_command, report):
+    """Turn on the spot until the target is in view. Never walks."""
+    try:
+        node.cancel_wave()
+        status = node.find(command.target, get_command)
+    except NewCommand:
+        raise
+    except Exception as exc:
+        node.get_logger().error(f'{type(exc).__name__}: {exc}')
+        status = 'failed'
+    finally:
+        node.publish_zero(count=10)
+
+    # A stop or replacement can arrive while the final zeroes are being sent.
+    incoming = get_command() if command.offset is not None else None
+    if incoming:
+        raise NewCommand(incoming)
+    report(command, status)
+
+
 def command_loop(node, get_command, report=lambda command, status: None, pending=None, help_text=None):
     log = node.get_logger()
     while True:
@@ -83,6 +103,9 @@ def command_loop(node, get_command, report=lambda command, status: None, pending
                 pending = get_command()
                 if pending is None:
                     report(command, node.start_wave())
+            elif command.action == 'find':
+                _find(node, command, get_command, report)
+                log.info('Waiting for the next command')
             elif command.action in WALK_ACTIONS:
                 _walk(node, command, get_command, report)
                 log.info('Waiting for the next command')

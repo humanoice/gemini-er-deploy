@@ -59,3 +59,32 @@ def test_incomplete_camera_response_cannot_produce_a_fix():
         response.output_text = '[{"point": [200, 750]}]'
         with pytest.raises(VisionError, match='incomplete'):
             VisionPointer(api_key='test').point(b'JPEG', 'chair')
+
+
+def test_camera_question_uses_medium_effort_and_returns_the_spoken_answer():
+    with patch('openai.OpenAI') as sdk:
+        create = sdk.return_value.responses.create
+        create.return_value.status = 'completed'
+        create.return_value.output_text = ' Yes, a red chair by the window.\n'
+        answer = VisionPointer(api_key='test').ask(b'JPEG', 'เห็นเก้าอี้ไหม')
+
+    sdk.assert_called_once_with(api_key='test', timeout=15.0, max_retries=1,
+                                default_headers={'Accept-Encoding': 'gzip, deflate'})
+    params = create.call_args.kwargs
+    assert params['model'] == 'gpt-6.2-astra'
+    assert params['service_tier'] == 'fast'
+    assert params['reasoning'] == {'effort': 'medium'}
+    prompt, image = params['input'][0]['content']
+    assert 'เห็นเก้าอี้ไหม' in prompt['text']
+    assert image == {'type': 'input_image', 'image_url': 'data:image/jpeg;base64,SlBFRw=='}
+    assert answer == 'Yes, a red chair by the window.'
+
+
+@pytest.mark.parametrize(('status', 'text'), [('incomplete', 'A chair.'), ('completed', ' ')])
+def test_camera_question_without_a_usable_answer_fails(status, text):
+    with patch('openai.OpenAI') as sdk:
+        response = sdk.return_value.responses.create.return_value
+        response.status = status
+        response.output_text = text
+        with pytest.raises(VisionError):
+            VisionPointer(api_key='test').ask(b'JPEG', 'what do you see?')

@@ -7,6 +7,7 @@ import json
 import logging
 import queue
 import threading
+import time
 from unittest.mock import Mock
 
 import numpy as np
@@ -266,9 +267,9 @@ def test_failed_session_names_its_cause_and_finishes_closing(monkeypatch):
 def test_voice_cannot_request_a_wave():
     commands = VoiceCommands()
     events = LiveEvents(commands)
-    [tool] = voice.SESSION['delegation']['responses']['tools']
-    assert tool['name'] == 'walk_to'
-    assert tool['parameters']['properties']['action']['enum'] == ['go', 'stop']
+    tools = {tool['name']: tool for tool in voice.SESSION['delegation']['responses']['tools']}
+    assert set(tools) == {'walk_to', 'find', 'look'}
+    assert tools['walk_to']['parameters']['properties']['action']['enum'] == ['go', 'stop']
     events.handle(delegation(1))
     for call_id, arguments, name in [('a', '{}', 'wave'), ('b', args('go_and_wave', 'chair'), 'walk_to'),
                                      ('c', args('wave'), 'walk_to')]:
@@ -375,3 +376,197 @@ def test_camera_failure_discards_wave_received_while_stopping():
         command_loop(node, commands.get, report)
     assert outcomes == [('chair', 2, 'failed')]
     node.start_wave.assert_not_called()
+
+
+def find_args(target):
+    return json.dumps({'target': target})
+
+
+def look_call(offset, call_id, question):
+    return call(offset, call_id, json.dumps({'question': question}), name='look')
+
+
+@pytest.mark.parametrize('outcome', ['found, 2.1 m away', 'found', 'not found', 'failed'])
+def test_find_turns_without_walking_and_reports_its_outcome(outcome):
+    commands = VoiceCommands()
+    events = LiveEvents(commands)
+    events.handle(delegation(1))
+    for call_id, arguments, name in [('a', find_args(''), 'find'), ('b', args('go', 'chair'), 'find'),
+                                     ('c', args('find', 'chair'), 'walk_to'),
+                                     ('d', find_args('x' * 301), 'find')]:
+        result, _ = events.handle(call(1, call_id, arguments, name))
+        assert json.loads(result['item']['output'])['status'] != 'accepted'
+    assert commands.get() is None
+    result, _ = events.handle(call(1, 'e', find_args(' เก้าอี้สีแดง '), 'find'))
+    assert json.loads(result['item']['output']) == {'status': 'accepted'}
+
+    node = Mock()
+    node.find.return_value = outcome
+    outcomes = []
+
+    def report(command, status):
+        outcomes.append((command, status))
+        commands.disconnect('done')
+
+    with pytest.raises(ConnectionError):
+        command_loop(node, commands.get, report)
+    assert outcomes == [(Command('find', 'เก้าอี้สีแดง', 1), outcome)]
+    node.run.assert_not_called()
+    node.publish_zero.assert_called_once_with(count=10)
+
+
+@pytest.mark.parametrize('replacement', ['stop', 'go'])
+def test_stop_or_a_walk_ends_a_search(replacement):
+    commands = VoiceCommands()
+    commands.submit(1, find_args('chair'), 'find')
+    node = Mock()
+    node.run.return_value = 0
+    actions = []
+
+    def searching(target, poll):
+        actions.append('search')
+        commands.submit(2, args(replacement, 'desk' if replacement == 'go' else ''))
+        raise NewCommand(poll())
+
+    def report(command, status):
+        actions.append(status)
+        commands.disconnect('done')
+
+    node.find.side_effect = searching
+    node.publish_zero.side_effect = lambda **kwargs: actions.append('zero')
+    with pytest.raises(ConnectionError):
+        command_loop(node, commands.get, report)
+    assert actions == ['search', 'zero', 'zero', 'stopped' if replacement == 'stop' else 'arrived']
+
+
+def test_camera_failure_during_a_search_is_reported_as_failed():
+    commands = VoiceCommands()
+    commands.submit(1, find_args('chair'), 'find')
+    node = Mock()
+    node.find.side_effect = RuntimeError('camera stopped sending frames')
+    outcomes = []
+
+    def report(command, status):
+        outcomes.append(status)
+        commands.disconnect('done')
+
+    with pytest.raises(ConnectionError):
+        command_loop(node, commands.get, report)
+    assert outcomes == ['failed']
+    node.publish_zero.assert_called_once_with(count=10)
+
+
+def converse(calls, look, log=None, close_after=None):
+    """Run a session that receives these tool calls; returns (sent events, commands).
+
+    The session closes after the first spoken outcome, or once close_after() holds.
+    """
+    async def exercise():
+        sent = []
+        inbox = asyncio.Queue()
+        commands = VoiceCommands()
+        audio = Mock()
+
+        def read():
+            time.sleep(0.005)
+            return b'\x00\x00' * 320
+
+        audio.read.side_effect = read
+        closing = []
+
+        class Socket:
+            async def send(self, raw):
+                event = json.loads(raw)
+                sent.append(event)
+                if event['type'] == 'session.start':
+                    inbox.put_nowait({'type': 'session.started'})
+                elif event['type'] == 'session.input_audio.append' and len(sent) == 2:
+                    for incoming in calls:
+                        inbox.put_nowait(incoming)
+                elif event['type'] == 'session.input_audio.append' and close_after:
+                    if close_after():
+                        closing.append(event)
+                    if len(closing) == 5:  # answers are sent after each microphone chunk
+                        inbox.put_nowait({'type': 'session.closed'})
+                elif event['type'] == 'session.commentary.append' and not close_after:
+                    inbox.put_nowait({'type': 'session.closed'})
+
+            async def recv(self):
+                return json.dumps(await inbox.get())
+
+            def __aiter__(self):
+                return self
+
+            __anext__ = recv
+
+        with pytest.raises(ConnectionError, match='closed'):
+            await asyncio.wait_for(_conversation(Socket(), audio, commands,
+                                                 log or logging.getLogger(), look), 5)
+        return sent, commands
+
+    return asyncio.run(exercise())
+
+
+def outputs(sent):
+    return [json.loads(e['item']['output'])['status'] for e in sent
+            if e['type'] == 'response.item.create']
+
+
+def comments(sent):
+    return [json.loads(e['content']) for e in sent if e['type'] == 'session.commentary.append']
+
+
+def test_look_answers_from_the_camera_without_touching_navigation():
+    asked = []
+
+    def look(question):
+        asked.append(question)
+        return 'Yes, a red chair by the window.'
+
+    sent, commands = converse([delegation(5), look_call(5, 'a', ' เห็นเก้าอี้ไหม ')], look)
+    assert asked == ['เห็นเก้าอี้ไหม']
+    assert outputs(sent) == ['looking']  # answered at once, before Astra
+    assert comments(sent) == [{'question': 'เห็นเก้าอี้ไหม',
+                               'seen': 'Yes, a red chair by the window.'}]
+    assert commands.get() is None and commands.latest == -1  # a walk would go on undisturbed
+
+
+def test_failed_look_is_spoken_and_keeps_the_session():
+    log = Mock()
+    sent, _ = converse([delegation(5), look_call(5, 'a', 'what do you see?')],
+                       Mock(side_effect=RuntimeError('no camera picture in the last 2 s')), log)
+    [comment] = comments(sent)
+    assert comment['seen'].startswith('failed')
+    assert 'no camera picture' in log.error.call_args.args[0]
+
+
+def test_only_the_newest_look_is_spoken():
+    newer_answered = threading.Event()
+    older_answered = threading.Event()
+
+    def look(question):
+        if question == 'older':
+            newer_answered.wait(2)
+            older_answered.set()
+            return 'a chair'
+        newer_answered.set()
+        return 'a desk'
+
+    sent, _ = converse([delegation(5), look_call(5, 'a', 'older'), look_call(5, 'b', 'newer')],
+                       look, close_after=older_answered.is_set)
+    assert outputs(sent) == ['looking', 'looking']
+    assert comments(sent) == [{'question': 'newer', 'seen': 'a desk'}]
+
+
+def test_invalid_or_unanswerable_looks_start_nothing():
+    look = Mock()
+    calls = [delegation(5), look_call(5, 'a', '  '), look_call(5, 'b', 'x' * 301),
+             call(5, 'c', args('go', 'chair'), name='look'), look_call(9, 'd', 'what do you see?'),
+             call(5, 'e', args('stop'))]
+    sent, _ = converse(calls, look, close_after=lambda: True)
+    assert outputs(sent) == ['invalid question', 'invalid question', 'invalid arguments',
+                             'unknown tool or delegation', 'accepted']
+    look.assert_not_called()
+    sent, _ = converse([delegation(5), look_call(5, 'a', 'what do you see?')], None,
+                       close_after=lambda: True)
+    assert outputs(sent) == ['camera unavailable']

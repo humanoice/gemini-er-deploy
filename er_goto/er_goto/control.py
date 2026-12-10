@@ -42,6 +42,10 @@ class GaveUp(Exception):
     """The target cannot be reached: not found, path blocked, or a run limit hit."""
 
 
+class NotFound(GaveUp):
+    """A whole search went by without the target in view."""
+
+
 @dataclass(frozen=True)
 class Tuning:
     stop_dist: float            # m, walk until this far in front of the target
@@ -178,10 +182,15 @@ class Navigator:
             STAND when dead reckoning says arrived, the fix is older than
             max_blind_time or max_blind_dist, the path is blocked, or stop().
     SEARCH  rotate left for search_turn_time, then STAND.
+
+    With approach=False the robot only finds the target: STAND and SEARCH are
+    the same, but a sighting makes PURSUE turn on the spot to face the fix by
+    dead reckoning and then finish. It never walks.
     """
 
-    def __init__(self, tuning, now, log=None):
+    def __init__(self, tuning, now, log=None, approach=True):
         self.t = tuning
+        self.approach = approach
         self.mode = STAND
         self.pose = Pose()
         self.path = 0.0
@@ -243,6 +252,12 @@ class Navigator:
         if self.path - fix.path > t.max_blind_dist:
             return self._stand(now, f'walked {self.path - fix.path:.2f} m since the newest fix')
         bearing, distance = self.target()
+        if not self.approach:
+            if abs(bearing) <= t.align_tol:
+                self.mode = DONE
+                self._log(f'DONE: facing the target, bearing {math.degrees(bearing):+.1f} deg')
+                return Command(done=True)
+            return Command(angular_z=min(max(t.k_turn * bearing, -t.turn_speed), t.turn_speed))
         step = pursue(bearing, distance, t)
         if step.action == DONE:
             return self._stand(now, f'reached by dead reckoning ({step.reason}), confirming')
@@ -305,6 +320,10 @@ class Navigator:
             return
         if self.mode != STAND:
             return
+        if not self.approach:
+            self.mode = PURSUE  # _decide only turns to face the fix
+            self._log(f'FOUND: bearing {math.degrees(bearing):+.1f} deg, turning to face it')
+            return
         bearing, distance = self.target()
         confirmed = look.standing or self._near(look)
         if not confirmed and (self._blocked or arrived(bearing, distance, self.t)):
@@ -361,7 +380,7 @@ class Navigator:
             return  # keep going on the newest fix until max_blind_time / max_blind_dist
         self._misses += 1
         if self._misses >= self.t.max_search:
-            raise GaveUp(f'target not found after {self._misses} standing looks')
+            raise NotFound(f'target not found after {self._misses} standing looks')
         self._fix = None
         self._anchor = None  # the next sighting may be another object
         self._stalls = 0

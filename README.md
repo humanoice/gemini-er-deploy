@@ -1,6 +1,6 @@
 # Noina (น้อยหน่า)
 
-Noina gives the RoboParty RPO humanoid real-time voice conversation and spoken walking and stopping. This fork of [RoboParty's deployment framework](https://github.com/Roboparty/roboparty_deploy) adds `er_goto` for the RDK X5. GPT-Live (`gpt-live-1.1`) handles conversation and delegates explicit movement requests to `walk_to`. GPT-6.2 Astra locates the requested object in a RealSense image, and the local ROS 2 node uses aligned depth to publish velocity commands. Voice mode listens while the session is running.
+Noina gives the RoboParty RPO humanoid real-time voice conversation, spoken walking and stopping, and answers about what its camera sees. This fork of [RoboParty's deployment framework](https://github.com/Roboparty/roboparty_deploy) adds `er_goto` for the RDK X5. GPT-Live (`gpt-live-1.1`) handles conversation and delegates explicit movement requests to `walk_to`, requests to find something to `find`, and questions about what is in view to `look`. GPT-6.2 Astra locates the requested object in a RealSense image or answers the question about it, and the local ROS 2 node uses aligned depth to publish velocity commands. Voice mode listens while the session is running.
 
 [Run guide](https://noina-run-guide.royallake19.chatgpt.site) · [中文](README_CN.md) · [License](LICENSE)
 
@@ -52,8 +52,10 @@ ros2 topic echo /cmd_vel_test --qos-reliability best_effort
 2. Place a red chair in view and say “Walk to the red chair.” Check that movement commands appear. Give a different destination and look for a zero command before the new pursuit.
 3. During pursuit, say “Stop walking.” Check for zero velocity followed by silence on the topic.
 4. Say “Walk to the chair.” Check the voice log for a `walk_to` call with action `go`. Say “Wave” and check that Noina declines without a tool call.
+5. Ask “What do you see?” and “Do you see a chair?” Check the voice log for a `look` call and an `ASK` line with Astra's answer, and that Noina's reply matches the camera. The velocity topic stays quiet.
+6. Say “Find the chair.” Check for a `find` call. With the chair in view the search ends at once with at most a short turn. With it out of view, only turn commands appear (`linear.x` stays 0); nothing moves in a dry run, so the search ends after `max_search` looks and Noina says she could not find it. Say “Stop” during a search and check for zero velocity.
 
-Microphone audio goes to OpenAI while voice mode runs. Astra receives the requested target and camera frames used to locate it.
+Microphone audio goes to OpenAI while voice mode runs. Astra receives the requested target or question and the camera frames used to answer it.
 
 ## Run on the robot
 
@@ -75,7 +77,7 @@ Stop the dry run and its topic monitor with **Ctrl+C**. Confirm manual walking a
 
    The launcher starts or reuses the RGB-D camera. Wait for **GPT-Live is listening** and confirm the robot is stable. Press **Y** once to hand control to `/cmd_vel`. The inference log should say `Controlled by /cmd_vel`.
 
-3. **Try a command.** “Walk to the red chair” walks until about 0.5 m away. Voice waving is off: Noina declines “Wave” or “Dance” and greets in words only. “Stop walking” cancels the walk. A new destination replaces the old one.
+3. **Try a command.** “Walk to the red chair” walks until about 0.5 m away. Voice waving is off: Noina declines “Wave” or “Dance” and greets in words only. “Stop walking” cancels the walk. A new destination replaces the old one. “What do you see?” and “Do you see my bottle?” are answered from the camera without moving, also during a walk. “Find the red chair” turns Noina on the spot, about 43° at a time, until she sees it; she then faces it and says so without walking to it, or says she could not find it after a little over one full turn. “Stop” ends a search too.
 
 **Keep the gamepad in hand.** During voice control, **Y** takes control back and **B** pauses inference. A spoken stop depends on microphone, network, and model latency. If the voice node dies mid-walk, inference can retain the last velocity command.
 

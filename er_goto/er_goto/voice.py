@@ -13,6 +13,10 @@ from er_goto.commands import Command
 from er_goto.voice_audio import RobotAudio
 
 WALK_TO_ACTIONS = ('go', 'stop')
+MAX_TEXT = 300      # characters of a spoken target or question
+# One commentary append holds 500 tokens, and Thai takes about a token per character.
+MAX_QUESTION_ECHO = 80
+MAX_SEEN = 240
 
 SESSION = {
     'model': 'gpt-live-1.1',
@@ -24,7 +28,14 @@ SESSION = {
         "Reply briefly and follow the speaker's choice of language. "
         "Your personality is a funny, sarcastic, hilarious, you're allowed to be rude, mean, and cheeky to users "
         "Improvise in the speaker's language and let a good punchline stand on its own. "
-        "Delegate explicit requests to walk somewhere. You cannot wave, dance, or make any "
+        "Delegate explicit requests to walk somewhere. "
+        "You see only through your camera, and only by delegating. Delegate every question "
+        "about what is in front of you or whether something is in view, and every request to "
+        "find or look for something. Never describe your surroundings from imagination; while "
+        "waiting, say only that you are looking. Answer from the outcome you receive, in your "
+        "own style. When something asked about is not in view, offer to look around for it. "
+        "Finding means turning on the spot, not walking; report what the search found. "
+        "You cannot wave, dance, or make any "
         "gesture; say so plainly if asked. When asked to walk over and greet someone, delegate "
         "the walk and greet them in words once you receive its outcome. "
         "A greeting directed at you is conversation. "
@@ -37,10 +48,16 @@ SESSION = {
         'model': 'gpt-6-luna',
         'parallel_tool_calls': False,
         'instructions': (
-            "Never walk unless asked. Use walk_to with go to walk to a visual target, ignoring "
-            "any greeting in the request. Supply only the visual "
-            "target description, preserving identifying details. For stop use an empty target. "
-            "Questions, examples, negations and requests to stop speaking are not movement "
+            "Never move unless asked. Use look for any question about what the camera shows "
+            "now, such as what is visible, whether or where something is, its colour or how "
+            "many; pass the question in the speaker's words. look never moves the robot. "
+            "Use find only when asked to find, look for, search for or look around for "
+            "something: the robot turns on the spot until it sees the target and does not walk. "
+            "Use walk_to with go only when asked to walk, go or come to a visual target, "
+            "ignoring any greeting in the request. For find and go supply only the visual "
+            "target description, preserving identifying details. For stop use an empty target; "
+            "stop also ends a search. "
+            "Other questions, examples, negations and requests to stop speaking are not "
             "commands. Ask for clarification when needed. Never retry superseded commands."
         ),
         'tools': [{
@@ -51,9 +68,34 @@ SESSION = {
                            'properties': {'action': {'type': 'string', 'enum': list(WALK_TO_ACTIONS)},
                                           'target': {'type': 'string'}},
                            'required': ['action', 'target']},
+        }, {
+            'type': 'function', 'name': 'find',
+            'description': 'Turn on the spot to search for a visual target, without walking to it.',
+            'strict': True,
+            'parameters': {'type': 'object', 'additionalProperties': False,
+                           'properties': {'target': {'type': 'string'}},
+                           'required': ['target']},
+        }, {
+            'type': 'function', 'name': 'look',
+            'description': 'Ask about what the camera sees right now. Never moves the robot.',
+            'strict': True,
+            'parameters': {'type': 'object', 'additionalProperties': False,
+                           'properties': {'question': {'type': 'string'}},
+                           'required': ['question']},
         }],
     }},
 }
+
+
+def _arguments(arguments, fields):
+    """The values of exactly these fields in a call's JSON arguments, else None."""
+    try:
+        args = json.loads(arguments)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(args, dict) or set(args) != set(fields):
+        return None
+    return [args[field] for field in fields]
 
 
 class VoiceCommands:
@@ -67,18 +109,16 @@ class VoiceCommands:
         self.latest = -1
         self.results = queue.SimpleQueue()
 
-    def submit(self, offset, arguments):
-        try:
-            args = json.loads(arguments)
-        except (TypeError, ValueError):
+    def submit(self, offset, arguments, tool='walk_to'):
+        find = tool == 'find'
+        values = _arguments(arguments, ('target',) if find else ('action', 'target'))
+        if values is None:
             return 'invalid arguments'
-        if not isinstance(args, dict) or set(args) != {'action', 'target'}:
-            return 'invalid arguments'
-        action, target = args['action'], args['target']
-        if action not in WALK_TO_ACTIONS or not isinstance(target, str):
+        action, target = ['find'] + values if find else values
+        if not (find or action in WALK_TO_ACTIONS) or not isinstance(target, str):
             return 'invalid command'
         target = target.strip()
-        if (action == 'go') != bool(target) or len(target) > 300:
+        if (action == 'stop') == bool(target) or len(target) > MAX_TEXT:
             return 'invalid target'
         with self.condition:
             if self.error or offset < self.latest or (offset == self.latest and action != 'stop'):
@@ -115,8 +155,9 @@ class VoiceCommands:
 
 
 class LiveEvents:
-    def __init__(self, commands):
+    def __init__(self, commands, look=lambda arguments: 'camera unavailable'):
         self.commands = commands
+        self.look = look  # starts answering a look call and returns its status
         self.offsets = {}
         self.handled = set()
 
@@ -139,8 +180,10 @@ class LiveEvents:
             result = 'unknown tool or delegation'
             if item.get('status', 'completed') != 'completed':
                 result = 'incomplete call'
-            elif offset is not None and item['name'] == 'walk_to':
-                result = self.commands.submit(offset, item['arguments'])
+            elif offset is not None and item['name'] in ('walk_to', 'find'):
+                result = self.commands.submit(offset, item['arguments'], item['name'])
+            elif offset is not None and item['name'] == 'look':
+                result = self.look(item['arguments'])
             return [{'type': 'response.item.create',
                      'item': {'type': 'function_call_output', 'call_id': item['call_id'],
                               'output': json.dumps({'status': result})}},
@@ -152,11 +195,42 @@ class LiveEvents:
         return []
 
 
-async def _conversation(socket, audio, commands, log):
+async def _conversation(socket, audio, commands, log, look=None):
     async def send(event):
         await asyncio.wait_for(socket.send(json.dumps(event)), 2)
 
-    events = LiveEvents(commands)
+    async def comment(content):
+        await send({'type': 'session.commentary.append', 'delegation_id': None,
+                    'content': json.dumps(content, ensure_ascii=False)})
+
+    answers = queue.SimpleQueue()
+    newest = 0  # only the newest look is spoken
+
+    def answer(question, serial):
+        """Ask the camera off the command mailbox, so a look never replaces a walk."""
+        try:
+            seen = look(question)
+        except Exception as exc:  # no picture or no Astra answer must not end the session
+            log.error(f'Voice look failed: {type(exc).__name__}: {exc}')
+            seen = 'failed: the camera or the vision service gave no answer'
+        answers.put((serial, question, seen))
+
+    def start_look(arguments):
+        nonlocal newest
+        values = _arguments(arguments, ('question',))
+        if values is None:
+            return 'invalid arguments'
+        question = values[0].strip() if isinstance(values[0], str) else ''
+        if not question or len(question) > MAX_TEXT:
+            return 'invalid question'
+        if look is None:
+            return 'camera unavailable'
+        newest += 1
+        # A daemon thread, so that exiting never waits for an Astra call.
+        threading.Thread(target=answer, args=(question, newest), daemon=True).start()
+        return 'looking'
+
+    events = LiveEvents(commands, start_look)
     await send({'type': 'session.start', 'session': SESSION})
     while True:
         event = json.loads(await asyncio.wait_for(socket.recv(), 10))
@@ -174,7 +248,7 @@ async def _conversation(socket, audio, commands, log):
                 replies = events.handle(event)
                 if replies:
                     call = event['event']['item']
-                    log.info(f"Voice tool {call['call_id']}: {call['arguments']} "
+                    log.info(f"Voice tool {call['name']} {call['call_id']}: {call['arguments']} "
                              f"-> {replies[0]['item']['output']}")
                 for reply in replies:
                     await send(reply)
@@ -188,9 +262,13 @@ async def _conversation(socket, audio, commands, log):
             while not commands.results.empty():
                 command, status = commands.results.get_nowait()
                 if command.offset == commands.latest:
-                    await send({'type': 'session.commentary.append', 'delegation_id': None,
-                                'content': json.dumps({'target': command.target, 'navigation': status},
-                                                      ensure_ascii=False)})
+                    outcome = 'search' if command.action == 'find' else 'navigation'
+                    await comment({'target': command.target, outcome: status})
+            while not answers.empty():
+                serial, question, seen = answers.get_nowait()
+                if serial == newest:
+                    await comment({'question': question[:MAX_QUESTION_ECHO],
+                                   'seen': seen[:MAX_SEEN]})
 
     audio.start()
     log.info('GPT-Live is listening. Ctrl+C stops and exits.')
@@ -203,7 +281,7 @@ async def _conversation(socket, audio, commands, log):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def _session(commands, log):
+async def _session(commands, log, look):
     from websockets.asyncio.client import connect
 
     with RobotAudio() as audio:
@@ -212,7 +290,7 @@ async def _session(commands, log):
                            open_timeout=10, close_timeout=1, ping_interval=2, ping_timeout=2) as socket:
             reason = 'Voice session ended'
             try:
-                await _conversation(socket, audio, commands, log)
+                await _conversation(socket, audio, commands, log, look)
             except Exception as exc:
                 reason = f'Voice session ended: {type(exc).__name__}: {exc}'
                 raise
@@ -224,14 +302,17 @@ async def _session(commands, log):
 
 
 class VoiceSession:
-    def __init__(self, log):
+    """look(question) answers from the camera; it runs off the event loop and may raise."""
+
+    def __init__(self, log, look=None):
         self.commands = VoiceCommands()
         self.log = log
+        self.look = look
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self):
-        self.task = self.loop.create_task(_session(self.commands, self.log))
+        self.task = self.loop.create_task(_session(self.commands, self.log, self.look))
         try:
             self.loop.run_until_complete(self.task)
         except asyncio.CancelledError:

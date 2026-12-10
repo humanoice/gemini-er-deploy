@@ -11,6 +11,9 @@ stalled control loop.
 
 With interactive:=true the node reads commands from the terminal instead of
 exiting on arrival; a command typed during a walk replaces the current target.
+
+Voice mode adds two things that never walk: find() turns on the spot until the
+target is in view, and ask() answers a question about the newest camera picture.
 """
 
 import math
@@ -36,7 +39,8 @@ from std_srvs.srv import SetBool
 
 from er_goto import control, geometry
 from er_goto.commands import Command, EXIT_FAILED, EXIT_OK, NewCommand, command_loop
-from er_goto.vision_client import (DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, DEFAULT_SERVICE_TIER,
+from er_goto.vision_client import (DEFAULT_ASK_REASONING_EFFORT, DEFAULT_MODEL,
+                                   DEFAULT_REASONING_EFFORT, DEFAULT_SERVICE_TIER,
                                    ResponseParseError, VisionError, VisionPointer, point_to_pixel)
 
 # clip_cmd in src/inference/robots/rpo/configs/beyondmimic.yaml.
@@ -44,6 +48,8 @@ POLICY_MAX_LINEAR_X = 0.6
 POLICY_MAX_ANGULAR_Z = 0.8
 
 EXIT_STOPPED = 130
+
+ASK_MAX_FRAME_AGE = 2.0  # s, a question is answered only from a picture this recent
 
 PARAMETERS = {
     # Runtime flags
@@ -62,6 +68,7 @@ PARAMETERS = {
     # Astra
     'model': DEFAULT_MODEL,
     'reasoning_effort': DEFAULT_REASONING_EFFORT,
+    'ask_reasoning_effort': DEFAULT_ASK_REASONING_EFFORT,
     'service_tier': DEFAULT_SERVICE_TIER,
     'vision_timeout': 15.0,
     'vision_retries': 1,
@@ -193,7 +200,8 @@ class ErGotoNode(Node):
 
         self.pointer = VisionPointer(
             model=p['model'], reasoning_effort=p['reasoning_effort'], service_tier=p['service_tier'],
-            timeout=p['vision_timeout'], retries=p['vision_retries'])
+            timeout=p['vision_timeout'], retries=p['vision_retries'],
+            ask_reasoning_effort=p['ask_reasoning_effort'])
 
         self._watchdog_stop = threading.Event()
         self._watchdog = threading.Thread(target=self._watchdog_loop, daemon=True)
@@ -424,6 +432,32 @@ class ErGotoNode(Node):
             return None
         return rgb.msg, depth.msg, info.msg
 
+    def _jpeg(self, rgb_msg):
+        """(BGR array, JPEG bytes) of a colour message."""
+        rgb = geometry.image_to_array(rgb_msg.encoding, rgb_msg.height, rgb_msg.width,
+                                      rgb_msg.step, rgb_msg.is_bigendian, rgb_msg.data)
+        bgr = geometry.to_bgr(rgb, rgb_msg.encoding)
+        ok, jpeg = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, self.p['jpeg_quality']])
+        if not ok:
+            raise RuntimeError('JPEG encoding failed')
+        return bgr, jpeg.tobytes()
+
+    def ask(self, question):
+        """Astra's short answer to a question about the newest camera picture.
+
+        Never moves the robot and may run on any thread, also during a walk.
+        Raises when there is no recent picture or Astra fails.
+        """
+        rgb = self._frame('rgb')
+        if rgb is None or time.monotonic() - rgb.received > ASK_MAX_FRAME_AGE:
+            raise RuntimeError(f'no camera picture in the last {ASK_MAX_FRAME_AGE:.0f} s')
+        _, jpeg = self._jpeg(rgb.msg)
+        started = time.monotonic()
+        answer = self.pointer.ask(jpeg, question)
+        self.get_logger().info(f'ASK "{question}": "{answer}", '
+                               f'latency {time.monotonic() - started:.1f} s')
+        return answer
+
     def _look(self, target, debug_dir, iteration, standing, rgb_msg, depth_msg, info):
         """Ask Astra where target is in these frames; runs on a Background thread.
 
@@ -431,16 +465,11 @@ class ErGotoNode(Node):
         could not be parsed. Raises VisionError (transient) or VisionFatalError.
         """
         name = f'LOOK {iteration} ({"standing" if standing else "moving"})'
-        rgb = geometry.image_to_array(rgb_msg.encoding, rgb_msg.height, rgb_msg.width,
-                                      rgb_msg.step, rgb_msg.is_bigendian, rgb_msg.data)
-        bgr = geometry.to_bgr(rgb, rgb_msg.encoding)
-        ok, jpeg = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, self.p['jpeg_quality']])
-        if not ok:
-            raise RuntimeError('JPEG encoding failed')
+        bgr, jpeg = self._jpeg(rgb_msg)
 
         started = time.monotonic()
         try:
-            points, text = self.pointer.point(jpeg.tobytes(), target)
+            points, text = self.pointer.point(jpeg, target)
         except ResponseParseError as exc:
             latency = time.monotonic() - started
             self.get_logger().warning(f'{name}: unusable answer ({exc}), latency {latency:.1f} s')
@@ -502,9 +531,40 @@ class ErGotoNode(Node):
         None; a command ends the walk with NewCommand.
         """
         log = self.get_logger()
+        try:
+            self._drive(target, poll_command, approach=True)
+        except control.GaveUp as exc:
+            log.error(f'Gave up: {exc}')
+            return EXIT_FAILED
+        log.info(f'Arrived at "{target}"')
+        return EXIT_OK
+
+    def find(self, target, poll_command=lambda: None):
+        """Turn on the spot until target is in view, then face it. Never walks.
+
+        Returns the outcome to report: 'found' (with the distance when depth is
+        valid), 'not found' after a whole search, or 'failed'. poll_command() ends
+        the search with NewCommand, as in run().
+        """
+        log = self.get_logger()
+        try:
+            distance = self._drive(target, poll_command, approach=False)
+        except control.NotFound as exc:
+            log.info(f'"{target}" is not in view anywhere around: {exc}')
+            return 'not found'
+        except control.GaveUp as exc:
+            log.error(f'Gave up: {exc}')
+            return 'failed'
+        log.info(f'Found "{target}" and facing it')
+        return 'found' if distance is None else f'found, {distance:.1f} m away'
+
+    def _drive(self, target, poll_command, approach):
+        """The control loop of run() and find(). Returns the target's distance (m, None =
+        unknown) once done; raises GaveUp."""
+        log = self.get_logger()
         p = self.p
-        log.info(f'Target: "{target}"; publishing to {self.cmd_topic}'
-                 f'{" (dry run)" if p["dry_run"] else ""}')
+        log.info(f'{"Target" if approach else "Looking around for"}: "{target}"; '
+                 f'publishing to {self.cmd_topic}{" (dry run)" if p["dry_run"] else ""}')
 
         def check_command():
             command = poll_command()
@@ -528,7 +588,7 @@ class ErGotoNode(Node):
         deadline = time.monotonic() + p['max_run_time']
         period = 1.0 / p['publish_rate']
         frame_timeout = max(2.0, 4 * p['max_frame_age'])
-        nav = control.Navigator(self.tuning, time.monotonic(), log=log.info)
+        nav = control.Navigator(self.tuning, time.monotonic(), log=log.info, approach=approach)
         wanted = None   # (Look, requested at) waiting for suitable frames
         running = None  # (Look, iteration, Background) waiting for Astra
         looks = 0
@@ -566,8 +626,7 @@ class ErGotoNode(Node):
 
                 command = nav.tick(now, self._walk_abort_reason)
                 if command.done:
-                    log.info(f'Arrived at "{target}"')
-                    return EXIT_OK
+                    return nav.target()[1]
                 if command.look is not None:
                     wanted = (command.look, now)
                 if wanted is not None:
@@ -585,9 +644,6 @@ class ErGotoNode(Node):
 
                 self._send(command.linear_x, command.angular_z)
                 time.sleep(max(period - (time.monotonic() - now), 0.0))
-        except control.GaveUp as exc:
-            log.error(f'Gave up: {exc}')
-            return EXIT_FAILED
         finally:
             with self._state_lock:
                 self._loop_active = False
@@ -661,7 +717,7 @@ def main(args=None):
         threading.Thread(target=executor.spin, daemon=True).start()
         if node.p['voice']:
             from er_goto.voice import VoiceSession
-            voice = VoiceSession(node.get_logger())
+            voice = VoiceSession(node.get_logger(), node.ask)
             voice.start()
             exit_code = command_loop(node, voice.commands.get, voice.commands.report)
         elif node.p['interactive']:

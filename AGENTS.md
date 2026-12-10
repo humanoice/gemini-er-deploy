@@ -7,6 +7,8 @@ Our goal is to
 3. The tool calls it can use from voice are
 3.1 Order the robot to walk to something, insert as a prompt (walk_to) into GPT-6.2 Astra. Voice can stop the robot from walking.
 3.2 Ask it dance with policy_wave.onnx
+3.3 Ask what it sees or whether it sees something (look). GPT-6.2 Astra answers from the current camera picture. The robot does not move.
+3.4 Ask it to find something (find). The robot turns on the spot until Astra sees the target, then faces it. It does not walk to it.
 
 
 ## Stack

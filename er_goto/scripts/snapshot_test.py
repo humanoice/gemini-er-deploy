@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Camera-free check of Astra pointing on saved photos (test stage 2). No ROS needed.
+"""Camera-free check of Astra on saved photos (test stage 2). No ROS needed.
 
     python3 er_goto/scripts/snapshot_test.py --target chair photo1.jpg photo2.jpg ...
+    python3 er_goto/scripts/snapshot_test.py --ask "what do you see?" photo1.jpg ...
 
-Draws every returned point on a copy of each photo, prints the latency per
+With --target, draws every returned point on a copy of each photo. With --ask,
+prints the answer the voice "look" tool would get. Both print the latency per
 photo and the median. OPENAI_API_KEY comes from the environment or the
 repository's .env file.
 """
@@ -24,7 +26,7 @@ sys.path.insert(0, str(PACKAGE_ROOT))
 
 from er_goto import control  # noqa: E402
 from er_goto.vision_client import (  # noqa: E402
-    DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, DEFAULT_SERVICE_TIER,
+    DEFAULT_ASK_REASONING_EFFORT, DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, DEFAULT_SERVICE_TIER,
     ResponseParseError, VisionError, VisionPointer, point_to_pixel)
 
 
@@ -64,11 +66,16 @@ def draw(image, points):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('images', nargs='+', type=Path, help='photos to test')
-    parser.add_argument('--target', required=True, help='object or command, e.g. chair')
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--target', help='object or command to point at, e.g. chair')
+    mode.add_argument('--ask', metavar='QUESTION',
+                      help='question to answer about each photo, e.g. "do you see a chair?"')
     parser.add_argument('--out', type=Path, default=Path('snapshot_out'),
                         help='directory for annotated copies (default: ./snapshot_out)')
     parser.add_argument('--model', default=DEFAULT_MODEL)
-    parser.add_argument('--reasoning-effort', '--thinking-level', default=DEFAULT_REASONING_EFFORT)
+    parser.add_argument('--reasoning-effort', '--thinking-level',
+                        help=f'default: {DEFAULT_REASONING_EFFORT} for --target, '
+                             f'{DEFAULT_ASK_REASONING_EFFORT} for --ask')
     parser.add_argument('--service-tier', default=DEFAULT_SERVICE_TIER)
     parser.add_argument('--timeout', type=float, default=15.0, help='seconds per request')
     parser.add_argument('--width', type=int, default=640,
@@ -76,11 +83,15 @@ def main():
     args = parser.parse_args()
 
     load_dotenv(REPO_ROOT / '.env')
-    target = control.extract_target(args.target)
-    pointer = VisionPointer(model=args.model, reasoning_effort=args.reasoning_effort,
+    target = control.extract_target(args.target) if args.target else None
+    pointer = VisionPointer(model=args.model,
+                            reasoning_effort=args.reasoning_effort or DEFAULT_REASONING_EFFORT,
+                            ask_reasoning_effort=(args.reasoning_effort
+                                                  or DEFAULT_ASK_REASONING_EFFORT),
                             service_tier=args.service_tier,
                             timeout=args.timeout, retries=0)
-    args.out.mkdir(parents=True, exist_ok=True)
+    if target:
+        args.out.mkdir(parents=True, exist_ok=True)
 
     latencies = []
     found = 0
@@ -97,13 +108,19 @@ def main():
 
         started = time.monotonic()
         try:
-            points, text = pointer.point(jpeg.tobytes(), target)
+            if target:
+                points, text = pointer.point(jpeg.tobytes(), target)
+            else:
+                answer = pointer.ask(jpeg.tobytes(), args.ask)
         except (VisionError, ResponseParseError) as exc:
             latency = time.monotonic() - started
             print(f'{path}: {type(exc).__name__}: {exc} ({latency:.1f} s)')
             continue
         latency = time.monotonic() - started
         latencies.append(latency)
+        if not target:
+            print(f'{path}: {answer} ({latency:.1f} s)')
+            continue
 
         if points:
             found += 1
@@ -117,7 +134,8 @@ def main():
         cv2.imwrite(str(out_path), draw(image, points))
         print(f'{path}: {summary}, {latency:.1f} s -> {out_path}')
 
-    print(f'\nTarget "{target}" found in {found}/{len(args.images)} photo(s)')
+    if target:
+        print(f'\nTarget "{target}" found in {found}/{len(args.images)} photo(s)')
     if latencies:
         print(f'Astra latency: median {statistics.median(latencies):.1f} s, '
               f'min {min(latencies):.1f} s, max {max(latencies):.1f} s')

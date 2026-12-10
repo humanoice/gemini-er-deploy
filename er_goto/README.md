@@ -57,7 +57,7 @@ python3 -m sounddevice
 ./tools/start_er_goto.sh --voice --dry-run
 ```
 
-The launcher selects a duplex device named reSpeaker or XVF3800. If discovery is ambiguous, set `RESPEAKER_DEVICE` to the exact index from `python3 -m sounddevice`. Once the log says GPT-Live is listening, speak naturally. GPT-Live handles the language, including switches during conversation. Microphone audio goes to OpenAI for the duration of the session. GPT-Live delegates explicit movement requests to a Responses backend with the `walk_to` tool. Astra receives camera frames and the requested target. [GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation)
+The launcher selects a duplex device named reSpeaker or XVF3800. If discovery is ambiguous, set `RESPEAKER_DEVICE` to the exact index from `python3 -m sounddevice`. Once the log says GPT-Live is listening, speak naturally. GPT-Live handles the language, including switches during conversation. Microphone audio goes to OpenAI for the duration of the session. GPT-Live delegates to a Responses backend with three tools: `walk_to` for explicit movement requests and stops, `find` to turn on the spot until a target is in view, and `look` for questions about what the camera shows. Astra receives camera frames and the requested target or question. [GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation)
 
 With the robot off and the camera running, check the following on `/cmd_vel_test`:
 
@@ -66,6 +66,14 @@ With the robot off and the camera running, check the following on `/cmd_vel_test
 3. Ask Noina to stop walking during pursuit and while Astra is processing an image. Verify zero velocity followed by silence on the topic. Time the spoken command to the first zero separately from the locally accepted stop to the first zero (one control tick during pursuit).
 4. Unplug the mic or disconnect the network mid-walk. After the failure is detected the node publishes zero and exits. Restart the script and verify it waits for a fresh spoken command.
 5. Say “Walk to the chair.” Simulate arrival by bringing the camera to the configured stopping distance. Voice waving is off, so `policy_wave.onnx` is never requested.
+6. Ask what Noina sees, and whether she sees an object that is in view and one that is not. Each `look` call is answered at once with `looking`; the `ASK` log line shows Astra's answer and its latency, and Noina speaks it. Ask during a pursuit and verify the pursuit continues.
+7. Ask Noina to find an object. Only turn commands appear (`linear.x` stays 0). Turn the camera toward the object between looks and verify the search ends with `found`; leave it out of view and verify `not found` after `max_search` looks. Ask her to stop during a search.
+
+### Seeing and finding
+
+`look` never enters the command queue, so it cannot replace or interrupt a walk. It sends the newest RGB frame (at most 2 s old) and the question to Astra at `ask_reasoning_effort` on its own thread. The tool call returns at once and the answer follows as spoken commentary, so a spoken stop never waits behind a camera question. Only the newest question is answered aloud.
+
+`find` runs the same loop as a walk with walking turned off: a standing LOOK, then SEARCH turns of `search_turn_time` until a LOOK shows the target. The robot then turns to face it by dead reckoning and reports `found` with the depth distance when there is one. After `max_search` standing LOOKs without the target it reports `not found`. It never publishes a forward speed, and a stop or a new command ends it like a walk.
 
 On the live RPO, `/inference_node/wave` (`std_srvs/srv/SetBool`) starts one hand wave on `true` and cancels a voice wave on `false`. The launcher patches the pinned inference sources before building. Inference selects `policy_wave.onnx` by name, plays `wave.npz` once, then switches back to walking. **Y** takes back control and **B** pauses inference during a voice wave.
 
@@ -135,7 +143,7 @@ Each stage must pass before the next; never skip to the floor test.
 | Stage | Setup | Pass criteria |
 | --- | --- | --- |
 | 1. Unit tests | Laptop, no ROS: `cd er_goto && python3 -m pytest test` | All pass |
-| 2. Snapshot | Laptop, saved room photos: `python3 er_goto/scripts/snapshot_test.py --target chair photos/*.jpg` | Chair marked correctly on 5 of 5 photos; median latency recorded |
+| 2. Snapshot | Laptop, saved room photos: `python3 er_goto/scripts/snapshot_test.py --target chair photos/*.jpg`, then `--ask "what do you see?"` and `--ask "do you see a chair?"` in place of `--target chair` | Chair marked correctly on 5 of 5 photos; answers match the photos; median latency recorded for both |
 | 3. Camera dry run | RDK X5 + camera, robot off: `./tools/start_er_goto.sh --dry-run --debug-images chair` | Holding the camera, bearing sign and distance (within about 15 % of a tape measure) are correct; commands stream at about `publish_rate` on `/cmd_vel_test` only (`ros2 topic hz /cmd_vel_test`). Nothing moves, so dead reckoning drifts: expect PURSUE / STAND cycles rather than DONE (the progress check is off in a dry run). Typing `walk to the lady` mid-run logs `Leaving "chair"`, stands and looks for the lady (new debug folder); `stop` publishes zero and `/cmd_vel_test` goes quiet; `quit`, Ctrl+D and Ctrl+C exit and the terminal still echoes |
 | 4. Crane | Robot hanging, BeyondMimic running, Y pressed | Legs step in the commanded direction and keep stepping while Astra thinks; Ctrl+C or `stop` mid-walk returns the legs to stepping in place, and a new target typed mid-walk stops them before turning; `kill -9` mid-walk keeps the last command until the operator presses Y |
 | 5. Floor | Open area, chair 2-3 m away, operator holding the gamepad | Robot walks without stopping between answers and ends 0.5 m (± 0.15 m) in front of the chair; also with the chair starting 90 deg to the side |
@@ -146,4 +154,4 @@ In stage 5, `STAND: walked ... since the newest fix` or `STAND: newest fix is ..
 
 For existing ROS parameter overrides, rename `thinking_level` to `reasoning_effort`, `gemini_timeout` to `vision_timeout`, and `gemini_retries` to `vision_retries`.
 
-All tunables are in `config/params.yaml` with comments. Main defaults: `stop_dist` 0.5 m, obstacle check off (`obstacle_dist` 0), `walk_speed` 0.35 m/s, `turn_speed` 0.5 rad/s, `k_turn` 1.5, `turn_in_place_angle` 0.5 rad, `max_blind_time` 10 s, `max_blind_dist` 2.5 m, `reasoning_effort` medium, `service_tier` fast, 15 s Astra timeout. `max_linear_x` / `max_angular_z` (0.5 / 0.6) are the node's clamps, below the policy's own limits (0.6 / 0.8). Topic names, `depth_scale`, `jpeg_quality` and `debug_dir` have defaults in `node.py` and can be overridden the same way.
+All tunables are in `config/params.yaml` with comments. Main defaults: `stop_dist` 0.5 m, obstacle check off (`obstacle_dist` 0), `walk_speed` 0.35 m/s, `turn_speed` 0.5 rad/s, `k_turn` 1.5, `turn_in_place_angle` 0.5 rad, `max_blind_time` 10 s, `max_blind_dist` 2.5 m, `reasoning_effort` medium (`ask_reasoning_effort` medium for spoken camera questions), `service_tier` fast, 15 s Astra timeout. `max_linear_x` / `max_angular_z` (0.5 / 0.6) are the node's clamps, below the policy's own limits (0.6 / 0.8). Topic names, `depth_scale`, `jpeg_quality` and `debug_dir` have defaults in `node.py` and can be overridden the same way.
