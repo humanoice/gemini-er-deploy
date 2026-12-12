@@ -7,7 +7,7 @@ import os
 import re
 from dataclasses import dataclass
 
-DEFAULT_MODEL = 'gpt-6.2-astra'
+DEFAULT_MODEL = 'gpt-6.3-astra'
 DEFAULT_REASONING_EFFORT = 'medium'
 DEFAULT_ASK_REASONING_EFFORT = 'medium'
 DEFAULT_SERVICE_TIER = 'fast'

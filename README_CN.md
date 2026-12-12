@@ -15,7 +15,7 @@
 
 开源地址：[Roboparty/roboparty_deploy](https://github.com/Roboparty/roboparty_deploy)。维护者：RoboParty；支持渠道：GitHub Issues。
 
-本分支新增 `er_goto`：在提示符下输入“walk to the chair”（走到椅子前）这样的文字指令，机器人借助 RDK X5 主控上的 OpenAI GPT-6.2 Astra 和 Intel RealSense D435i 找到目标物体并走过去。见[走到椅子前](#走到椅子前)。
+本分支新增 `er_goto`：在提示符下输入“walk to the chair”（走到椅子前）这样的文字指令，机器人借助 RDK X5 主控上的 OpenAI GPT-6.3 Astra 和 Intel RealSense D435i 找到目标物体并走过去。见[走到椅子前](#走到椅子前)。
 
 ## 文档导航
 
@@ -26,7 +26,7 @@
 | [YAML 配置参考](docs/configuration_CN.md) | 配置文件加载关系、硬件、推理、相机和标零参数，以及排列顺序和约束 |
 | [通用操作](docs/operation_CN.md) | 构建、ROS 自动检测、日志、手柄和服务 |
 | [Python SDK](docs/python_sdk_CN.md) | IMU、电机、机器人接口，以及示例脚本适用范围 |
-| [走向物体（er_goto，英文）](er_goto/README.md) | GPT-6.2 Astra 走向物体节点：工作原理、参数、安全与测试计划 |
+| [走向物体（er_goto，英文）](er_goto/README.md) | GPT-6.3 Astra 走向物体节点：工作原理、参数、安全与测试计划 |
 
 ## 项目架构
 
@@ -37,7 +37,7 @@
 | `src/inference` | 机器人接口、ONNX 策略推理、观测组装和动作数据读取 |
 | `src/inference/robots` | 各机器人的硬件配置、策略参数、模型与动作数据 |
 | `src/camera` | RealSense 接入、深度处理与观测发布 |
-| `er_goto` | 用 GPT-6.2 Astra 在 RealSense 图像中定位物体并走过去；发布 `/cmd_vel` |
+| `er_goto` | 用 GPT-6.3 Astra 在 RealSense 图像中定位物体并走过去；发布 `/cmd_vel` |
 | `tools` | 环境检测及机器人、相机、`er_goto` 启动工具 |
 | `scripts` | Python SDK 示例和电机标零工具 |
 | `docs` | 环境、部署、配置与接口文档 |
@@ -46,7 +46,7 @@
 
 ## 走到椅子前
 
-`er_goto` 边走边看。GPT-6.2 Astra 在后台线程中指出相机图像里椅子的位置，本地代码结合对齐的深度图，把该点换算为方位角和距离。两次回答之间，机器人朝最新结果继续行走，并用航位推算修正拍照之后自身的移动。只有在确认到达、结果过旧或前方受阻需要重新观察、以及搜索目标时才会停下，最终停在椅子前约 0.5 m 处。
+`er_goto` 边走边看。GPT-6.3 Astra 在后台线程中指出相机图像里椅子的位置，本地代码结合对齐的深度图，把该点换算为方位角和距离。两次回答之间，机器人朝最新结果继续行走，并用航位推算修正拍照之后自身的移动。只有在确认到达、结果过旧或前方受阻需要重新观察、以及搜索目标时才会停下，最终停在椅子前约 0.5 m 处。
 
 ### RDK X5 一次性准备
 

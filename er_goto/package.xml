@@ -3,7 +3,7 @@
 <package format="3">
   <name>er_goto</name>
   <version>0.1.0</version>
-  <description>Walk the RPO humanoid to an object located by GPT-6.2 Astra in the RealSense image.</description>
+  <description>Walk the RPO humanoid to an object located by GPT-6.3 Astra in the RealSense image.</description>
   <maintainer email="33903086+sitthaveet@users.noreply.github.com">Son</maintainer>
   <license>GPL-3.0-only</license>
 

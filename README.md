@@ -1,6 +1,6 @@
 # Noina (น้อยหน่า)
 
-Noina gives the RoboParty RPO humanoid real-time voice conversation, spoken walking and stopping, and answers about what its camera sees. This fork of [RoboParty's deployment framework](https://github.com/Roboparty/roboparty_deploy) adds `er_goto` for the RDK X5. GPT-Live (`gpt-live-1.1`) handles conversation and delegates explicit movement requests to `walk_to`, requests to find something to `find`, and questions about what is in view to `look`. GPT-6.2 Astra locates the requested object in a RealSense image or answers the question about it, and the local ROS 2 node uses aligned depth to publish velocity commands. Voice mode listens while the session is running.
+Noina gives the RoboParty RPO humanoid real-time voice conversation, spoken walking and stopping, and answers about what its camera sees. This fork of [RoboParty's deployment framework](https://github.com/Roboparty/roboparty_deploy) adds `er_goto` for the RDK X5. GPT-Live (`gpt-live-1.1`) handles conversation and delegates explicit movement requests to `walk_to`, requests to find something to `find`, and questions about what is in view to `look`. GPT-6.3 Astra locates the requested object in a RealSense image or answers the question about it, and the local ROS 2 node uses aligned depth to publish velocity commands. Voice mode listens while the session is running.
 
 [Run guide](https://noina-run-guide.royallake19.chatgpt.site) · [中文](README_CN.md) · [License](LICENSE)
 
@@ -29,7 +29,7 @@ chmod 600 .env
 nano .env
 ```
 
-Set `OPENAI_API_KEY` for GPT-Live (`gpt-live-1.1`), its movement-command delegate (`gpt-6-luna`), and camera targeting (`gpt-6.2-astra`). The X5 needs internet access even in a dry run. Keep the key in the git-ignored `.env` at the root of the checkout.
+Set `OPENAI_API_KEY` for GPT-Live (`gpt-live-1.1`), its movement-command delegate (`gpt-6-luna`), and camera targeting (`gpt-6.3-astra`). The X5 needs internet access even in a dry run. Keep the key in the git-ignored `.env` at the root of the checkout.
 
 ## Run a voice dry run
 

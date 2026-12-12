@@ -1,6 +1,6 @@
 # er_goto
 
-Tell the RPO humanoid "walk to the chair": `er_goto` asks GPT-6.2 Astra where the chair is in the RealSense image, then walks the robot there by publishing `/cmd_vel`, stopping about 0.5 m in front of it. The RPO runs BeyondMimic and takes velocity commands after the operator presses **Y**.
+Tell the RPO humanoid "walk to the chair": `er_goto` asks GPT-6.3 Astra where the chair is in the RealSense image, then walks the robot there by publishing `/cmd_vel`, stopping about 0.5 m in front of it. The RPO runs BeyondMimic and takes velocity commands after the operator presses **Y**.
 
 ## How it works
 

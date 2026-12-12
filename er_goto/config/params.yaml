@@ -5,7 +5,7 @@
 er_goto:
   ros__parameters:
     # Astra
-    model: "gpt-6.2-astra"
+    model: "gpt-6.3-astra"
     reasoning_effort: "medium"
     ask_reasoning_effort: "medium"  # for spoken questions about the picture
     service_tier: "fast"

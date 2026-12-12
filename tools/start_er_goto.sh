@@ -23,7 +23,7 @@ show_usage() {
     echo "Usage: $0 [--voice] [--dry-run] [--debug-images] [--restart-camera] [FIRST COMMAND...]"
     echo
     echo "Opens an er_goto> prompt: type where to go, e.g. \"go to the black chair\", and the robot"
-    echo "walks there using GPT-6.2 Astra and the RealSense camera. Type the next target"
+    echo "walks there using GPT-6.3 Astra and the RealSense camera. Type the next target"
     echo "whenever you like; a command typed while walking replaces the current target."
     echo "\"stop\" halts the robot, \"quit\" or Ctrl+D exits, Ctrl+C stops the robot and exits."
     echo

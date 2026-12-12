@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""ROS 2 node: walk the robot to an object that GPT-6.2 Astra points at.
+"""ROS 2 node: walk the robot to an object that GPT-6.3 Astra points at.
 
 Look while walking: Astra answers "where is the target in this image" on a
 background thread while the control loop keeps publishing at publish_rate,
