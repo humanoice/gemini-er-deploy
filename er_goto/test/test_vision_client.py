@@ -88,3 +88,21 @@ def test_camera_question_without_a_usable_answer_fails(status, text):
         response.output_text = text
         with pytest.raises(VisionError):
             VisionPointer(api_key='test').ask(b'JPEG', 'what do you see?')
+
+
+def test_silent_scene_uses_existing_vision_settings_and_no_storage():
+    with patch('openai.OpenAI') as sdk:
+        options = sdk.return_value.with_options
+        create = options.return_value.responses.create
+        create.return_value.status = 'completed'
+        create.return_value.output_text = ' Red chair on left.\n'
+        assert VisionPointer(api_key='test').describe_scene(b'JPEG', 4.0) == 'Red chair on left.'
+        options.assert_called_once_with(timeout=4.0, max_retries=0)
+        params = create.call_args.kwargs
+        assert params['store'] is False
+        assert params['reasoning'] == {'effort': 'medium'}
+        assert params['service_tier'] == 'fast'
+        for text in ('UNAVAILABLE', ' ', 'x' * 401):
+            create.return_value.output_text = text
+            with pytest.raises(VisionError):
+                VisionPointer(api_key='test').describe_scene(b'JPEG', 4.0)

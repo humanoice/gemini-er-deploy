@@ -1,6 +1,6 @@
 # Noina (น้อยหน่า)
 
-Noina gives the RoboParty RPO humanoid real-time voice conversation, spoken walking and stopping, and answers about what its camera sees. This fork of [RoboParty's deployment framework](https://github.com/Roboparty/roboparty_deploy) adds `er_goto` for the RDK X5. GPT-Live (`gpt-live-1.1`) handles conversation and delegates explicit movement requests to `walk_to`, requests to find something to `find`, and questions about what is in view to `look`. GPT-6.3 Astra locates the requested object in a RealSense image or answers the question about it, and the local ROS 2 node uses aligned depth to publish velocity commands. Voice mode listens while the session is running.
+Noina gives the RoboParty RPO humanoid real-time voice conversation, spoken walking and stopping, and answers about what its camera sees. This fork of [RoboParty's deployment framework](https://github.com/Roboparty/roboparty_deploy) adds `er_goto` for the RDK X5. GPT-Live (`gpt-live-1.1`) handles conversation and delegates explicit movement requests to `walk_to`, requests to find something to `find`, and questions needing a fresh image to `look`. It can answer simple questions directly from recent camera observations. GPT-6.3 Astra locates the requested object in a RealSense image or answers the question about it, and the local ROS 2 node uses aligned depth to publish velocity commands. Voice mode listens while the session is running.
 
 [Run guide](https://noina-run-guide.royallake19.chatgpt.site) · [中文](README_CN.md) · [License](LICENSE)
 
@@ -33,6 +33,8 @@ Set `OPENAI_API_KEY` for GPT-Live (`gpt-live-1.1`), its movement-command delegat
 
 ## Run a voice dry run
 
+**Voice mode sends microphone audio and camera images to OpenAI, including in dry runs.** By default Noina sends a frame to Astra every two seconds even during silence. Set `continuous_vision: false` in [params.yaml](er_goto/config/params.yaml) before starting to send images only for questions and movement requests.
+
 Keep the robot powered off and run the launcher from the repository root. The launcher builds the node, starts or reuses the RealSense `er_camera_session` in `screen`, and checks the RGB and aligned depth streams.
 
 ```bash
@@ -52,10 +54,8 @@ ros2 topic echo /cmd_vel_test --qos-reliability best_effort
 2. Place a red chair in view and say “Walk to the red chair.” Check that movement commands appear. Give a different destination and look for a zero command before the new pursuit.
 3. During pursuit, say “Stop walking.” Check for zero velocity followed by silence on the topic.
 4. Say “Walk to the chair.” Check the voice log for a `walk_to` call with action `go`. Say “Wave” and check that Noina declines without a tool call.
-5. Ask “What do you see?” and “Do you see a chair?” Check the voice log for a `look` call and an `ASK` line with Astra's answer, and that Noina's reply matches the camera. The velocity topic stays quiet.
+5. Wait for `Background camera view updated`, then ask “What do you see?” Noina should answer from the current view without a `look` call. Say “Check again for a chair” and verify a `look` call and an `ASK` line. The velocity topic stays quiet.
 6. Say “Find the chair.” Check for a `find` call. With the chair in view the search ends at once with at most a short turn. With it out of view, only turn commands appear (`linear.x` stays 0); nothing moves in a dry run, so the search ends after `max_search` looks and Noina says she could not find it. Say “Stop” during a search and check for zero velocity.
-
-Microphone audio goes to OpenAI while voice mode runs. Astra receives the requested target or question and the camera frames used to answer it.
 
 ## Run on the robot
 

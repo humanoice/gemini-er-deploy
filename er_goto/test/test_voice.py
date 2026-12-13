@@ -570,3 +570,78 @@ def test_invalid_or_unanswerable_looks_start_nothing():
     sent, _ = converse([delegation(5), look_call(5, 'a', 'what do you see?')], None,
                        close_after=lambda: True)
     assert outputs(sent) == ['camera unavailable']
+
+
+def test_silent_scene_refresh_stop_and_shutdown_with_pending_vision():
+    from er_goto.scene import SceneFrame, SceneMonitor
+
+    async def exercise():
+        inbox = asyncio.Queue()
+        commands = VoiceCommands()
+        calls, spoken, observations = [], [], []
+        release = threading.Event()
+        audio = Mock()
+        audio.read.side_effect = lambda: time.sleep(0.005) or b'\0' * 640
+        preview = np.zeros((48, 64, 3), dtype=np.uint8)
+
+        def describe(image):
+            calls.append(image)
+            if len(calls) == 2:
+                release.wait(3)
+                return 'old view'
+            return 'chair' if len(calls) == 1 else 'desk'
+
+        scene = SceneMonitor(lambda: SceneFrame(time.monotonic(), preview, 'picture'),
+                             describe, logging.getLogger(), interval=0.2)
+
+        class Socket:
+            async def send(self, raw):
+                event = json.loads(raw)
+                kind = event['type']
+                if kind == 'session.start':
+                    inbox.put_nowait({'type': 'session.started'})
+                elif kind == 'session.thinking.append':
+                    assert event['delegation_id'] is None
+                    observations.append(event['content'])
+                    if 'expired' in event['content']:
+                        assert scene.paused
+                        inbox.put_nowait(call(1, 'b', args('stop')))
+                    elif 'desk' in event['content']:
+                        inbox.put_nowait({'type': 'session.closed'})
+                elif kind == 'session.input_audio.append' and len(calls) == 2 and not commands.current:
+                    inbox.put_nowait(delegation(1))
+                    inbox.put_nowait(call(1, 'a', '{"target":"chair"}', name='find'))
+                elif kind == 'response.create':
+                    command = commands.get()
+                    assert scene.paused
+                    if command.action == 'find':
+                        self.search = command
+                    else:
+                        assert command.action == 'stop'
+                        # Even a late result at the same offset cannot resume the camera.
+                        commands.report(self.search, 'found')
+                        commands.report(command, 'stopped')
+                elif kind == 'session.commentary.append':
+                    spoken.append(json.loads(event['content']))
+
+            async def recv(self):
+                return json.dumps(await inbox.get())
+
+            def __aiter__(self):
+                return self
+
+            __anext__ = recv
+
+        try:
+            with pytest.raises(ConnectionError, match='closed'):
+                await asyncio.wait_for(_conversation(Socket(), audio, commands,
+                                                     logging.getLogger(), scene=scene), 2)
+            assert len(observations) == 3
+            assert 'chair' in observations[0] and 'expired' in observations[1]
+            assert 'desk' in observations[2]
+            assert spoken == [{'target': '', 'navigation': 'stopped'}]
+            assert scene.inflight == 1
+        finally:
+            release.set()
+
+    asyncio.run(exercise())

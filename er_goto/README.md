@@ -18,6 +18,7 @@ Astra never outputs velocities: local code turns its point into motion. A LOOK t
 | --- | --- |
 | `er_goto/node.py` | ROS node: camera subscriptions, `/cmd_vel` publisher, state machine, watchdog, signal handling, `er_goto>` prompt |
 | `er_goto/vision_client.py` | Astra call with timeout and retry, JSON parsing (code fences), `[y, x]` to pixel |
+| `er_goto/scene.py` | Background camera observations, local change detection and expiry for GPT-Live |
 | `er_goto/geometry.py` | Image decoding, pixel to bearing/distance, obstacle check (pure functions) |
 | `er_goto/control.py` | Dead reckoning, pursuit law, STAND / PURSUE / SEARCH state machine (`Navigator`), prompt and command-to-target parsing (no ROS) |
 | `config/realsense_d435i_rgbd.yaml` | RealSense config: colour on, depth aligned to colour, 640x480 at 15 fps |
@@ -57,7 +58,7 @@ python3 -m sounddevice
 ./tools/start_er_goto.sh --voice --dry-run
 ```
 
-The launcher selects a duplex device named reSpeaker or XVF3800. If discovery is ambiguous, set `RESPEAKER_DEVICE` to the exact index from `python3 -m sounddevice`. Once the log says GPT-Live is listening, speak naturally. GPT-Live handles the language, including switches during conversation. Microphone audio goes to OpenAI for the duration of the session. GPT-Live delegates to a Responses backend with three tools: `walk_to` for explicit movement requests and stops, `find` to turn on the spot until a target is in view, and `look` for questions about what the camera shows. Astra receives camera frames and the requested target or question. [GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation)
+The launcher selects a duplex device named reSpeaker or XVF3800. If discovery is ambiguous, set `RESPEAKER_DEVICE` to the exact index from `python3 -m sounddevice`. Once the log says GPT-Live is listening, speak naturally. GPT-Live handles the language, including switches during conversation. Microphone audio goes to OpenAI for the duration of the session. GPT-Live delegates to a Responses backend with three tools: `walk_to` for explicit movement requests and stops, `find` to turn on the spot until a target is in view, and `look` for questions that need a fresh frame. By default Astra also receives a camera image every two seconds during idle voice mode, including silence and dry runs. [GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation)
 
 With the robot off and the camera running, check the following on `/cmd_vel_test`:
 
@@ -66,10 +67,16 @@ With the robot off and the camera running, check the following on `/cmd_vel_test
 3. Ask Noina to stop walking during pursuit and while Astra is processing an image. Verify zero velocity followed by silence on the topic. Time the spoken command to the first zero separately from the locally accepted stop to the first zero (one control tick during pursuit).
 4. Unplug the mic or disconnect the network mid-walk. After the failure is detected the node publishes zero and exits. Restart the script and verify it waits for a fresh spoken command.
 5. Say “Walk to the chair.” Simulate arrival by bringing the camera to the configured stopping distance. Voice waving is off, so `policy_wave.onnx` is never requested.
-6. Ask what Noina sees, and whether she sees an object that is in view and one that is not. Each `look` call is answered at once with `looking`; the `ASK` log line shows Astra's answer and its latency, and Noina speaks it. Ask during a pursuit and verify the pursuit continues.
+6. Wait for `Background camera view updated`. Check for silence until you ask “What do you see?” Expect a direct answer. Ask about a missing object or explicitly request a recheck and expect a `look` call and `ASK` log. Turn the camera to a different scene and check for expiry and a new description. Ask during pursuit and verify the pursuit continues.
 7. Ask Noina to find an object. Only turn commands appear (`linear.x` stays 0). Turn the camera toward the object between looks and verify the search ends with `found`; leave it out of view and verify `not found` after `max_search` looks. Ask her to stop during a search.
 
 ### Seeing and finding
+
+When `continuous_vision` is enabled, the voice session sends the latest RGB frame to Astra every `scene_interval` seconds (2 by default). At most `scene_max_inflight` requests (2) run in parallel. The application keeps the observation in memory and sends changed descriptions to GPT-Live as silent context. It saves no background images. Set `continuous_vision: false` in `config/params.yaml` before startup for on-demand vision only.
+
+After `scene_max_age` seconds (4 from capture), loss of camera input or a large change in the thumbnail, the node tells GPT-Live the old view has expired. Small changes may escape detection. Request a fresh look for details, reading, precise counts or changes. Omitted items require a fresh check. GPT-Live decides whether to use an observation, so verify the result in conversation.
+
+By default `scene_pause_during_motion` suspends new background requests throughout a walk or search. The session invalidates the view when a command starts and refreshes from a new frame after it ends. Navigation always uses its own Astra localization and aligned depth.
 
 `look` never enters the command queue, so it cannot replace or interrupt a walk. It sends the newest RGB frame (at most 2 s old) and the question to Astra at `ask_reasoning_effort` on its own thread. The tool call returns at once and the answer follows as spoken commentary, so a spoken stop never waits behind a camera question. Only the newest question is answered aloud.
 

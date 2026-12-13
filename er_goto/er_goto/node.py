@@ -39,6 +39,7 @@ from std_srvs.srv import SetBool
 
 from er_goto import control, geometry
 from er_goto.commands import Command, EXIT_FAILED, EXIT_OK, NewCommand, command_loop
+from er_goto.scene import SceneFrame, SceneMonitor
 from er_goto.vision_client import (DEFAULT_ASK_REASONING_EFFORT, DEFAULT_MODEL,
                                    DEFAULT_REASONING_EFFORT, DEFAULT_SERVICE_TIER,
                                    ResponseParseError, VisionError, VisionPointer, point_to_pixel)
@@ -74,6 +75,12 @@ PARAMETERS = {
     'vision_retries': 1,
     'max_api_errors': 3,
     'jpeg_quality': 90,
+    # Background observations for GPT-Live only
+    'continuous_vision': True,
+    'scene_interval': 2.0,
+    'scene_max_age': 4.0,
+    'scene_max_inflight': 2,
+    'scene_pause_during_motion': True,
     # Control
     'stop_dist': 0.5,
     'arrive_tol': 0.1,
@@ -227,7 +234,7 @@ class ErGotoNode(Node):
         for name in ('stop_dist', 'align_tol', 'k_turn', 'slow_dist', 'search_turn_time',
                      'max_blind_time', 'max_blind_dist', 'max_run_time', 'max_frame_age',
                      'watchdog_timeout', 'vision_timeout', 'publish_rate', 'startup_timeout',
-                     'depth_scale'):
+                     'depth_scale', 'scene_interval', 'scene_max_age'):
             if not p[name] > 0.0:
                 errors.append(f'{name} must be > 0')
         for name in ('arrive_tol', 'settle_time'):
@@ -244,7 +251,7 @@ class ErGotoNode(Node):
             errors.append('publish_rate too low for watchdog_timeout (need 2 periods < timeout)')
         if p['obstacle_dist'] > 0.0 and p['obstacle_dist'] >= p['stop_dist']:
             errors.append('obstacle_dist must be < stop_dist, or the target blocks the last step')
-        for name in ('max_search', 'max_iterations', 'max_api_errors'):
+        for name in ('max_search', 'max_iterations', 'max_api_errors', 'scene_max_inflight'):
             if p[name] < 1:
                 errors.append(f'{name} must be >= 1')
         if errors:
@@ -432,15 +439,45 @@ class ErGotoNode(Node):
             return None
         return rgb.msg, depth.msg, info.msg
 
-    def _jpeg(self, rgb_msg):
-        """(BGR array, JPEG bytes) of a colour message."""
+    @staticmethod
+    def _bgr(rgb_msg):
         rgb = geometry.image_to_array(rgb_msg.encoding, rgb_msg.height, rgb_msg.width,
                                       rgb_msg.step, rgb_msg.is_bigendian, rgb_msg.data)
-        bgr = geometry.to_bgr(rgb, rgb_msg.encoding)
+        return geometry.to_bgr(rgb, rgb_msg.encoding)
+
+    def _jpeg(self, rgb_msg):
+        """(BGR array, JPEG bytes) of a colour message."""
+        bgr = self._bgr(rgb_msg)
         ok, jpeg = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, self.p['jpeg_quality']])
         if not ok:
             raise RuntimeError('JPEG encoding failed')
         return bgr, jpeg.tobytes()
+
+    def _scene_frame(self):
+        rgb = self._frame('rgb')
+        if rgb is None:
+            return None
+        now = time.monotonic()
+        stamp = rgb.msg.header.stamp
+        captured = rgb.received
+        if stamp.sec or stamp.nanosec:
+            # Translate the camera's ROS timestamp to our monotonic clock.
+            delay = (self.get_clock().now().nanoseconds - stamp.sec * 10**9 - stamp.nanosec) / 1e9
+            captured = min(captured, now - delay)
+        if now - captured > self.p['max_frame_age']:
+            return None
+        preview = cv2.resize(self._bgr(rgb.msg), (64, 48), interpolation=cv2.INTER_AREA)
+        return SceneFrame(captured, preview, rgb.msg)
+
+    def scene_monitor(self):
+        p = self.p
+        if not p['continuous_vision']:
+            return None
+        return SceneMonitor(
+            self._scene_frame,
+            lambda msg: self.pointer.describe_scene(self._jpeg(msg)[1], p['scene_max_age']),
+            self.get_logger(), interval=p['scene_interval'], max_age=p['scene_max_age'],
+            max_inflight=p['scene_max_inflight'], pause_during_motion=p['scene_pause_during_motion'])
 
     def ask(self, question):
         """Astra's short answer to a question about the newest camera picture.
@@ -717,7 +754,7 @@ def main(args=None):
         threading.Thread(target=executor.spin, daemon=True).start()
         if node.p['voice']:
             from er_goto.voice import VoiceSession
-            voice = VoiceSession(node.get_logger(), node.ask)
+            voice = VoiceSession(node.get_logger(), node.ask, node.scene_monitor())
             voice.start()
             exit_code = command_loop(node, voice.commands.get, voice.commands.report)
         elif node.p['interactive']:
