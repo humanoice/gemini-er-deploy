@@ -5,6 +5,7 @@ from contextlib import suppress
 import os
 import queue
 import threading
+import time
 
 import numpy as np
 
@@ -26,7 +27,7 @@ class RobotAudio:
             raise RuntimeError('Select one duplex reSpeaker with RESPEAKER_DEVICE '
                                '(see python3 -m sounddevice)')
         index = matches[0]
-        self.input = queue.Queue(maxsize=25)
+        self.input = None
         self.output = bytearray()
         self.lock = threading.Lock()
         self.error = None
@@ -42,10 +43,13 @@ class RobotAudio:
 
     def _callback(self, indata, outdata, frames, timing, status):
         outdata.fill(0)
-        try:
-            self.input.put_nowait(indata[:, 0].astype('<i2', copy=False).tobytes())
-        except queue.Full:
-            self.error = 'microphone stream fell behind'
+        if self.input is not None and not self.error:
+            try:
+                self.input.put_nowait(indata[:, 0].astype('<i2', copy=False).tobytes())
+            except queue.Full:
+                gap = time.monotonic() - self.last_read
+                self.error = (f'microphone stream fell behind ({self.input.maxsize} blocks queued, '
+                              f'{gap:.3f}s since last read started)')
         with self.lock:
             size = min(len(self.output), frames * 2)
             if size:
@@ -56,6 +60,11 @@ class RobotAudio:
     def read(self):
         if self.error or not self.stream.active:
             raise RuntimeError(self.error or 'reSpeaker stream stopped')
+        self.last_read = time.monotonic()
+        # PortAudio can call back during start(), before the upload worker is ready.
+        # Ignore startup audio only; overflow after this point must end the session.
+        if self.input is None:
+            self.input = queue.Queue(maxsize=25)
         try:
             chunks = [self.input.get(timeout=0.5)]
         except queue.Empty as exc:

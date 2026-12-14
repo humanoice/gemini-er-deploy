@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import queue
+import sys
 import threading
 import time
 from unittest.mock import Mock
@@ -102,6 +103,7 @@ def test_active_walk_zeroed_before_next_target_or_disconnect(disconnect):
 
 def test_duplex_callback_selects_processed_mic_and_plays_on_both_channels():
     audio = RobotAudio()
+    audio.error = None
     audio.lock = threading.Lock()
     audio.input = queue.Queue()
     audio.output = bytearray()
@@ -111,6 +113,36 @@ def test_duplex_callback_selects_processed_mic_and_plays_on_both_channels():
     audio._callback(microphones, outgoing, 4, None, None)
     assert np.frombuffer(audio.input.get(), dtype='<i2').tolist() == [0, 6, 12, 18]
     assert outgoing.tolist() == [[100, 100], [-200, -200], [0, 0], [0, 0]]
+
+
+def test_mic_ignores_startup_burst_but_fails_on_live_overflow(monkeypatch):
+    sd = Mock()
+    sd.query_devices.return_value = [
+        {'name': 'reSpeaker', 'max_input_channels': 2, 'max_output_channels': 2}]
+    monkeypatch.setitem(sys.modules, 'sounddevice', sd)
+    monkeypatch.delenv('RESPEAKER_DEVICE', raising=False)
+
+    with RobotAudio() as audio:
+        def capture(value):
+            block = np.full((320, 2), value, dtype=np.int16)
+            audio._callback(block, np.empty_like(block), 320, None, None)
+
+        audio.start()
+        for _ in range(26):
+            capture(1)
+
+        async def first_read():
+            reader = asyncio.create_task(asyncio.to_thread(audio.read))
+            while audio.input is None and not reader.done():
+                await asyncio.sleep(0.001)
+            capture(2)
+            return await reader
+
+        assert asyncio.run(first_read()) == b'\x02\x00' * 320
+        for _ in range(26):
+            capture(3)
+        with pytest.raises(RuntimeError, match='microphone stream fell behind .*25 blocks'):
+            audio.read()
 
 
 def test_read_takes_the_whole_microphone_backlog():
@@ -205,9 +237,10 @@ def test_missing_microphone_frames_end_session():
 
         audio = Mock()
         audio.read.side_effect = RuntimeError('microphone disconnected')
+        log = Mock()
         with pytest.raises(RuntimeError, match='microphone disconnected'):
-            await asyncio.wait_for(_conversation(OpenSocket(), audio, VoiceCommands(),
-                                                 logging.getLogger()), 1)
+            await asyncio.wait_for(_conversation(OpenSocket(), audio, VoiceCommands(), log), 1)
+        log.info.assert_not_called()
     asyncio.run(exercise())
 
 
@@ -505,6 +538,25 @@ def converse(calls, look, log=None, close_after=None):
         return sent, commands
 
     return asyncio.run(exercise())
+
+
+def test_audio_upload_continues_while_first_ros_log_blocks():
+    logging_started = threading.Event()
+    uploaded = threading.Event()
+    log = Mock()
+
+    def slow_log(message):
+        logging_started.set()
+        assert uploaded.wait(2), 'startup logging blocked the microphone uploader'
+
+    def on_upload():
+        if logging_started.is_set():
+            uploaded.set()
+        return uploaded.is_set()
+
+    log.info.side_effect = slow_log
+    converse([], None, log, close_after=on_upload)
+    assert uploaded.is_set()
 
 
 def outputs(sent):

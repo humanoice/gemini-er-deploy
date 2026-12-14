@@ -267,11 +267,14 @@ async def _conversation(socket, audio, commands, log, look=None, scene=None):
                     await send(reply)
         raise ConnectionError('Live connection ended')
 
+    async def send_audio():
+        chunk = await asyncio.to_thread(audio.read)
+        await send({'type': 'session.input_audio.append',
+                    'audio': base64.b64encode(chunk).decode('ascii')})
+
     async def transmit():
         while True:
-            chunk = await asyncio.to_thread(audio.read)
-            await send({'type': 'session.input_audio.append',
-                        'audio': base64.b64encode(chunk).decode('ascii')})
+            await send_audio()
             while not commands.results.empty():
                 command, status = commands.results.get_nowait()
                 if command is commands.current:
@@ -286,8 +289,14 @@ async def _conversation(socket, audio, commands, log, look=None, scene=None):
                                    'seen': seen[:MAX_SEEN]})
 
     audio.start()
-    log.info('GPT-Live is listening. Ctrl+C stops and exits.')
-    tasks = [asyncio.create_task(receive()), asyncio.create_task(transmit())]
+    await send_audio()
+    # The first ROS log on the X5 can take the entire 500 ms microphone buffer.
+    # Keep sending audio while the logger resolves its caller and writes the message.
+    tasks = [
+        asyncio.create_task(receive()),
+        asyncio.create_task(transmit()),
+        asyncio.create_task(asyncio.to_thread(log.info, 'GPT-Live is listening. Ctrl+C stops and exits.')),
+    ]
     if scene:
         tasks.append(asyncio.create_task(scene.run(observe)))
     try:
