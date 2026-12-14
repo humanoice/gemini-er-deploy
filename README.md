@@ -33,7 +33,7 @@ Set `OPENAI_API_KEY` for GPT-Live (`gpt-live-1.1`), its movement-command delegat
 
 ## Run a voice dry run
 
-**Voice mode sends microphone audio and camera images to OpenAI, including in dry runs.** By default Noina sends a frame to Astra every two seconds even during silence. Set `continuous_vision: false` in [params.yaml](er_goto/config/params.yaml) before starting to send images only for questions and movement requests.
+**Voice mode sends microphone audio and camera images to OpenAI, including in dry runs.** By default Noina sends a frame to Astra every four seconds even during silence. Set `continuous_vision: false` in [params.yaml](er_goto/config/params.yaml) before starting to send images only for questions and movement requests.
 
 Keep the robot powered off and run the launcher from the repository root. The launcher builds the node, starts or reuses the RealSense `er_camera_session` in `screen`, and checks the RGB and aligned depth streams.
 

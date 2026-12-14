@@ -58,7 +58,7 @@ python3 -m sounddevice
 ./tools/start_er_goto.sh --voice --dry-run
 ```
 
-The launcher selects a duplex device named reSpeaker or XVF3800. If discovery is ambiguous, set `RESPEAKER_DEVICE` to the exact index from `python3 -m sounddevice`. Once the log says GPT-Live is listening, speak naturally. GPT-Live handles the language, including switches during conversation. Microphone audio goes to OpenAI for the duration of the session. GPT-Live delegates to a Responses backend with three tools: `walk_to` for explicit movement requests and stops, `find` to turn on the spot until a target is in view, and `look` for questions that need a fresh frame. By default Astra also receives a camera image every two seconds during idle voice mode, including silence and dry runs. [GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation)
+The launcher selects a duplex device named reSpeaker or XVF3800. If discovery is ambiguous, set `RESPEAKER_DEVICE` to the exact index from `python3 -m sounddevice`. Once the log says GPT-Live is listening, speak naturally. GPT-Live handles the language, including switches during conversation. Microphone audio goes to OpenAI for the duration of the session. GPT-Live delegates to a Responses backend with three tools: `walk_to` for explicit movement requests and stops, `find` to turn on the spot until a target is in view, and `look` for questions that need a fresh frame. By default Astra also receives a camera image every four seconds during idle voice mode, including silence and dry runs. [GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation)
 
 With the robot off and the camera running, check the following on `/cmd_vel_test`:
 
@@ -72,7 +72,7 @@ With the robot off and the camera running, check the following on `/cmd_vel_test
 
 ### Seeing and finding
 
-When `continuous_vision` is enabled, the voice session sends the latest RGB frame to Astra every `scene_interval` seconds (2 by default). At most `scene_max_inflight` requests (2) run in parallel. The application keeps the observation in memory and sends changed descriptions to GPT-Live as silent context. It saves no background images. Set `continuous_vision: false` in `config/params.yaml` before startup for on-demand vision only.
+When `continuous_vision` is enabled, the voice session sends the latest RGB frame to Astra every `scene_interval` seconds (4 by default). At most `scene_max_inflight` requests (2) run in parallel. The application keeps the observation in memory and sends changed descriptions to GPT-Live as silent context. It saves no background images. Set `continuous_vision: false` in `config/params.yaml` before startup for on-demand vision only.
 
 After `scene_max_age` seconds (4 from capture), loss of camera input or a large change in the thumbnail, the node tells GPT-Live the old view has expired. Small changes may escape detection. Request a fresh look for details, reading, precise counts or changes. Omitted items require a fresh check. GPT-Live decides whether to use an observation, so verify the result in conversation.
 

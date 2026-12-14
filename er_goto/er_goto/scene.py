@@ -20,7 +20,7 @@ class SceneFrame:
 class SceneMonitor:
     """The voice event loop owns the state. Workers only return observations."""
 
-    def __init__(self, read_frame, describe, log, *, interval=2.0, max_age=4.0,
+    def __init__(self, read_frame, describe, log, *, interval=4.0, max_age=4.0,
                  max_inflight=2, pause_during_motion=True):
         self.read_frame = read_frame
         self.describe = describe

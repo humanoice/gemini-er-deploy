@@ -15,7 +15,8 @@ def frame(at, color=0):
 
 @pytest.fixture
 def scene():
-    monitor = SceneMonitor(Mock(), Mock(), Mock())
+    # Use overlapping observations to exercise ordering and renewal before expiry.
+    monitor = SceneMonitor(Mock(), Mock(), Mock(), interval=2.0)
     # Run individual worker callbacks manually, in any order.
     with patch('er_goto.scene.threading.Thread') as thread:
         monitor.requests = []
@@ -27,6 +28,16 @@ def scene():
 def finish(scene, index, answer):
     scene.describe.return_value = answer
     scene._request(scene.requests[index])
+
+
+def test_default_background_interval_is_four_seconds():
+    monitor = SceneMonitor(Mock(), Mock(), Mock())
+    with patch('er_goto.scene.threading.Thread') as thread:
+        for t in (0, 2, 3.99):
+            monitor.update(frame(t), t)
+        assert thread.call_count == 1
+        monitor.update(frame(4), 4)
+        assert thread.call_count == 2
 
 
 def test_orders_by_capture_limits_inflight_and_skips_backlog(scene):

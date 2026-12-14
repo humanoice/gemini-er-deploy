@@ -77,7 +77,7 @@ PARAMETERS = {
     'jpeg_quality': 90,
     # Background observations for GPT-Live only
     'continuous_vision': True,
-    'scene_interval': 2.0,
+    'scene_interval': 4.0,
     'scene_max_age': 4.0,
     'scene_max_inflight': 2,
     'scene_pause_during_motion': True,

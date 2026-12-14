@@ -15,7 +15,7 @@ er_goto:
 
     # Voice mode only. Sends frames to Astra even while nobody is speaking.
     continuous_vision: true      # false = only upload on a question or movement request
-    scene_interval: 2.0          # s between background requests
+    scene_interval: 4.0          # s between background requests
     scene_max_age: 4.0           # s since capture, including inference time
     scene_max_inflight: 2        # no backlog when the service is slow
     scene_pause_during_motion: true  # pause during find and walk_to
