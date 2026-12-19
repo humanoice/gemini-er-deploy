@@ -97,6 +97,13 @@ def _arguments(arguments, fields):
     return [args[field] for field in fields]
 
 
+def _text(value):
+    """value without surrounding space, or None unless it is a string of at most MAX_TEXT."""
+    if not isinstance(value, str) or len(value.strip()) > MAX_TEXT:
+        return None
+    return value.strip()
+
+
 class VoiceCommands:
     """Keep the newest request. Disconnect permanently invalidates this mailbox."""
 
@@ -109,22 +116,16 @@ class VoiceCommands:
         self.current = None  # a stop can supersede a go at the same offset
         self.results = queue.SimpleQueue()
 
-    def submit(self, offset, arguments, tool='walk_to'):
-        find = tool == 'find'
-        values = _arguments(arguments, ('target',) if find else ('action', 'target'))
-        if values is None:
-            return 'invalid arguments'
-        action, target = ['find'] + values if find else values
-        if not (find or action in WALK_TO_ACTIONS) or not isinstance(target, str):
-            return 'invalid command'
-        target = target.strip()
-        if (action == 'stop') == bool(target) or len(target) > MAX_TEXT:
+    def submit(self, offset, action, target):
+        """Queue 'go' or 'find' with a target, or 'stop' without one, from delegation offset."""
+        target = _text(target)
+        if target is None or (action == 'stop') == bool(target):
             return 'invalid target'
         with self.condition:
             if self.error or offset < self.latest or (offset == self.latest and action != 'stop'):
                 return 'superseded'
             self.latest = offset
-            command = Command(action, target, offset)
+            command = Command(action, target)
             self.current = command
             if action == 'stop':
                 self.stop = command
@@ -156,11 +157,28 @@ class VoiceCommands:
 
 
 class LiveEvents:
-    def __init__(self, commands, look=lambda arguments: 'camera unavailable'):
+    """Turn completed function calls into commands. look(arguments) starts a camera question."""
+
+    def __init__(self, commands, look):
         self.commands = commands
-        self.look = look  # starts answering a look call and returns its status
+        self.tools = {'walk_to': self._walk_to, 'find': self._find,
+                      'look': lambda offset, arguments: look(arguments)}
         self.offsets = {}
         self.handled = set()
+
+    def _walk_to(self, offset, arguments):
+        values = _arguments(arguments, ('action', 'target'))
+        if values is None:
+            return 'invalid arguments'
+        if values[0] not in WALK_TO_ACTIONS:
+            return 'invalid command'
+        return self.commands.submit(offset, *values)
+
+    def _find(self, offset, arguments):
+        values = _arguments(arguments, ('target',))
+        if values is None:
+            return 'invalid arguments'
+        return self.commands.submit(offset, 'find', values[0])
 
     def handle(self, event):
         """Translate completed function calls only. Never execute transcript fragments."""
@@ -178,13 +196,13 @@ class LiveEvents:
                 return []
             self.handled.add(item['call_id'])
             offset = self.offsets.get(event.get('delegation_id'))
-            result = 'unknown tool or delegation'
+            tool = self.tools.get(item['name'])
             if item.get('status', 'completed') != 'completed':
                 result = 'incomplete call'
-            elif offset is not None and item['name'] in ('walk_to', 'find'):
-                result = self.commands.submit(offset, item['arguments'], item['name'])
-            elif offset is not None and item['name'] == 'look':
-                result = self.look(item['arguments'])
+            elif offset is None or tool is None:
+                result = 'unknown tool or delegation'
+            else:
+                result = tool(offset, item['arguments'])
             return [{'type': 'response.item.create',
                      'item': {'type': 'function_call_output', 'call_id': item['call_id'],
                               'output': json.dumps({'status': result})}},
@@ -196,7 +214,7 @@ class LiveEvents:
         return []
 
 
-async def _conversation(peer, commands, log, look=None):
+async def _conversation(peer, commands, log, look):
     def comment(content):
         peer.send({'type': 'session.commentary.append', 'delegation_id': None,
                    'content': json.dumps(content, ensure_ascii=False)})
@@ -218,11 +236,9 @@ async def _conversation(peer, commands, log, look=None):
         values = _arguments(arguments, ('question',))
         if values is None:
             return 'invalid arguments'
-        question = values[0].strip() if isinstance(values[0], str) else ''
-        if not question or len(question) > MAX_TEXT:
+        question = _text(values[0])
+        if not question:
             return 'invalid question'
-        if look is None:
-            return 'camera unavailable'
         newest += 1
         # A daemon thread, so that exiting never waits for an Astra call.
         threading.Thread(target=answer, args=(question, newest), daemon=True).start()
@@ -293,7 +309,7 @@ async def _session(commands, log, look, camera):
 class VoiceSession:
     """look(question) answers from the camera; it runs off the event loop and may raise."""
 
-    def __init__(self, log, look=None, camera=None):
+    def __init__(self, log, look, camera=None):
         self.commands = VoiceCommands()
         self.log = log
         self.look = look

@@ -12,6 +12,8 @@ from aiortc.mediastreams import MediaStreamError
 import av
 import openai
 
+from er_goto.vision_client import OPENAI_HEADERS
+
 
 class Microphone(AudioStreamTrack):
     def __init__(self, audio, fail):
@@ -73,9 +75,8 @@ class Camera(VideoStreamTrack):
 
 
 async def _answer(session, sdp):
-    # The X5 system Brotli is too old for the SDK's HTTP decoder.
     async with openai.AsyncOpenAI(timeout=12, max_retries=0,
-                                  default_headers={'Accept-Encoding': 'gzip, deflate'}) as client:
+                                  default_headers=OPENAI_HEADERS) as client:
         result = await client.live.create(session=session, transport={'type': 'webrtc', 'sdp': sdp})
         return RTCSessionDescription(type='answer', sdp=result.transport.sdp)
 

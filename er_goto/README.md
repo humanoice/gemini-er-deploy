@@ -16,17 +16,20 @@ Astra never outputs velocities: local code turns its point into motion. A LOOK t
 
 | Path | Purpose |
 | --- | --- |
-| `er_goto/node.py` | ROS node: camera subscriptions, `/cmd_vel` publisher, state machine, watchdog, signal handling, `er_goto>` prompt |
+| `er_goto/node.py` | ROS node: camera subscriptions, `/cmd_vel` publisher, control loop, watchdog, signal handling, `er_goto>` prompt |
+| `er_goto/commands.py` | Command loop shared by the prompt and voice: go, find, stop, replacement mid-walk |
 | `er_goto/vision_client.py` | Astra call with timeout and retry, JSON parsing (code fences), `[y, x]` to pixel |
+| `er_goto/voice.py` | GPT-Live session, delegated tools (`walk_to`, `find`, `look`) and the spoken results |
 | `er_goto/live_webrtc.py` | GPT-Live connection, microphone and speaker audio, H.264 video and event channel |
+| `er_goto/voice_audio.py` | Duplex reSpeaker XVF3800 audio stream |
 | `er_goto/geometry.py` | Image decoding, pixel to bearing/distance, obstacle check (pure functions) |
 | `er_goto/control.py` | Dead reckoning, pursuit law, STAND / PURSUE / SEARCH state machine (`Navigator`), prompt and command-to-target parsing (no ROS) |
 | `config/realsense_d435i_rgbd.yaml` | RealSense config: colour on, depth aligned to colour, 640x480 at 15 fps |
 | `config/params.yaml` | All tunables |
 | `launch/er_goto.launch.py` | One target, then exit: starts the node with `params.yaml`; `target`, `dry_run`, `save_debug_images` arguments |
 | `scripts/snapshot_test.py` | Camera-free: Astra on saved photos, draws the points, prints latency |
-| `test/` | Unit tests for geometry, parsing and decisions |
-| `../tools/start_er_goto.sh` | Sets the DDS environment, builds, starts the camera in `screen`, runs the node with the `er_goto>` prompt |
+| `test/` | Unit tests for geometry, parsing, decisions, voice and WebRTC |
+| `../tools/start_er_goto.sh` | Sets the DDS environment, builds, starts the camera in `screen`, runs the node with the `er_goto>` prompt or `--voice` |
 
 ## Setup on the RDK X5
 
@@ -66,23 +69,21 @@ With the robot off and the camera running, check the following on `/cmd_vel_test
 2. Ask Noina to walk to the red chair in your language. While it is pursuing, ask for a different destination. Check for zero velocity before it looks for the replacement.
 3. Ask Noina to stop walking during pursuit and while Astra is processing an image. Verify zero velocity followed by silence on the topic. Time the spoken command to the first zero separately from the locally accepted stop to the first zero (one control tick during pursuit).
 4. Unplug the mic or disconnect the network mid-walk. After the failure is detected the node publishes zero and exits. Restart the script and verify it waits for a fresh spoken command.
-5. Say “Walk to the chair.” Simulate arrival by bringing the camera to the configured stopping distance. Voice waving is off, so `policy_wave.onnx` is never requested.
+5. Say “Walk to the chair.” Simulate arrival by bringing the camera to the configured stopping distance. Noina greets in words only; she cannot wave.
 6. Wait for `GPT-Live video streaming (H.264)`. Ask “What do you see?” and expect a direct answer. Change the scene and ask again. Request an explicit recheck and expect a `look` call and an `ASK` log. Ask during pursuit and verify the pursuit continues.
 7. Ask Noina to find an object. Only turn commands appear (`linear.x` stays 0). Turn the camera toward the object between looks and verify the search ends with `found`; leave it out of view and verify `not found` after `max_search` looks. Ask her to stop during a search.
 
 ### Seeing and finding
 
-Voice mode uses one [GPT-Live WebRTC connection](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live) for duplex audio, send-only H.264 video and tool events. The X5 needs outbound UDP connectivity. Install the voice requirements even if you used the old WebSocket version. They include the OpenAI Live SDK and a Python 3.10 compatibility constraint for the WebRTC handshake.
+Voice mode uses one [GPT-Live WebRTC connection](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live) for duplex audio, send-only H.264 video and tool events. The X5 needs outbound UDP connectivity. The voice requirements include the OpenAI Live SDK and a Python 3.10 compatibility constraint for the WebRTC handshake.
 
 With `continuous_vision: true`, the node streams the latest RealSense color image at up to 10 fps. It skips duplicate frames and pauses video when the image is older than `max_frame_age` (0.5 s by default). It tells GPT-Live when the feed becomes unavailable or resumes. GPT-Live samples the stream and can miss quick changes or fine text. Ask for a fresh check when details matter.
 
 Set `continuous_vision: false` in `config/params.yaml` before startup to omit the video track and delegate camera questions to `look`. In either mode Astra receives pictures only for requested checks, searches and navigation. Navigation continues to use Astra localization and aligned depth.
 
-`look` never enters the command queue, so it cannot replace or interrupt a walk. It sends the newest RGB frame (at most 2 s old) and the question to Astra at `ask_reasoning_effort` on its own thread. The tool call returns at once and the answer follows as spoken commentary, so a spoken stop never waits behind a camera question. Only the newest question is answered aloud.
+`look` never enters the command queue, so it cannot replace or interrupt a walk. It sends the newest RGB frame (at most 2 s old) and the question to Astra at `reasoning_effort` on its own thread. The tool call returns at once and the answer follows as spoken commentary, so a spoken stop never waits behind a camera question. Only the newest question is answered aloud.
 
 `find` runs the same loop as a walk with walking turned off: a standing LOOK, then SEARCH turns of `search_turn_time` until a LOOK shows the target. The robot then turns to face it by dead reckoning and reports `found` with the depth distance when there is one. After `max_search` standing LOOKs without the target it reports `not found`. It never publishes a forward speed, and a stop or a new command ends it like a walk.
-
-On the live RPO, `/inference_node/wave` (`std_srvs/srv/SetBool`) starts one hand wave on `true` and cancels a voice wave on `false`. The launcher patches the pinned inference sources before building. Inference selects `policy_wave.onnx` by name, plays `wave.npz` once, then switches back to walking. **Y** takes back control and **B** pauses inference during a voice wave.
 
 After the dry run, repeat on the crane, then follow the existing floor test. Use `./tools/start_robot.sh` and `./tools/start_er_goto.sh --voice` for these stages. Keep the gamepad in hand. A spoken stop depends on audio capture, the network and model latency. **Y** takes back control locally. Ctrl+C stops the node and ends the voice session.
 
@@ -159,6 +160,4 @@ In stage 5, `STAND: walked ... since the newest fix` or `STAND: newest fix is ..
 
 ## Parameters
 
-For existing ROS parameter overrides, rename `thinking_level` to `reasoning_effort`, `gemini_timeout` to `vision_timeout`, and `gemini_retries` to `vision_retries`.
-
-All tunables are in `config/params.yaml` with comments. Main defaults: `stop_dist` 0.5 m, obstacle check off (`obstacle_dist` 0), `walk_speed` 0.35 m/s, `turn_speed` 0.5 rad/s, `k_turn` 1.5, `turn_in_place_angle` 0.5 rad, `max_blind_time` 10 s, `max_blind_dist` 2.5 m, `reasoning_effort` medium (`ask_reasoning_effort` medium for spoken camera questions), `service_tier` fast, 15 s Astra timeout. `max_linear_x` / `max_angular_z` (0.5 / 0.6) are the node's clamps, below the policy's own limits (0.6 / 0.8). Topic names, `depth_scale`, `jpeg_quality` and `debug_dir` have defaults in `node.py` and can be overridden the same way.
+All tunables are in `config/params.yaml` with comments. Main defaults: `stop_dist` 0.5 m, obstacle check off (`obstacle_dist` 0), `walk_speed` 0.35 m/s, `turn_speed` 0.5 rad/s, `k_turn` 1.5, `turn_in_place_angle` 0.5 rad, `max_blind_time` 10 s, `max_blind_dist` 2.5 m, `reasoning_effort` medium (pointing and spoken camera questions), `service_tier` fast, 15 s Astra timeout. `max_linear_x` / `max_angular_z` (0.5 / 0.6) are the node's clamps, below the policy's own limits (0.6 / 0.8). Topic names, `depth_scale`, `jpeg_quality` and `debug_dir` have defaults in `node.py` and can be overridden the same way.

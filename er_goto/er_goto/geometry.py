@@ -36,7 +36,9 @@ def image_to_array(encoding, height, width, step, is_bigendian, data):
     if step < row_bytes or raw.size < height * step:
         raise ValueError(f'image buffer too small: {raw.size} bytes for {height}x{step}')
     rows = np.ascontiguousarray(raw[:height * step].reshape(height, step)[:, :row_bytes])
-    image = rows.view(dtype).reshape(height, width, channels).astype(dtype.newbyteorder('='))
+    # A view of data when the byte order is already native: callers copy before writing.
+    image = rows.view(dtype).reshape(height, width, channels).astype(dtype.newbyteorder('='),
+                                                                      copy=False)
     return image[:, :, 0] if channels == 1 else image
 
 

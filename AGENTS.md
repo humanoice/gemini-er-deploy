@@ -6,7 +6,7 @@ Our goal is to
 2. It can interact and talk with humans.
 3. The tool calls it can use from voice are
 3.1 Order the robot to walk to something, insert as a prompt (walk_to) into GPT-6.3 Astra. Voice can stop the robot from walking.
-3.2 Ask it dance with policy_wave.onnx
+3.2 (Removed) Dancing with policy_wave.onnx. Noina declines waving and dancing and greets in words only.
 3.3 GPT-Live answers from live video. For a fresh check (look), GPT-6.3 Astra answers from the current camera picture. The robot does not move.
 3.4 Ask it to find something (find). The robot turns on the spot until Astra sees the target, then faces it. It does not walk to it.
 

@@ -35,21 +35,23 @@ from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from rclpy.utilities import remove_ros_args
 from sensor_msgs.msg import CameraInfo, Image
-from std_srvs.srv import SetBool
 
 from er_goto import control, geometry
-from er_goto.commands import Command, EXIT_FAILED, EXIT_OK, NewCommand, command_loop
-from er_goto.vision_client import (DEFAULT_ASK_REASONING_EFFORT, DEFAULT_MODEL,
-                                   DEFAULT_REASONING_EFFORT, DEFAULT_SERVICE_TIER,
+from er_goto.commands import Command, NewCommand, command_loop
+from er_goto.vision_client import (DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, DEFAULT_SERVICE_TIER,
                                    ResponseParseError, VisionError, VisionPointer, point_to_pixel)
 
 # clip_cmd in src/inference/robots/rpo/configs/beyondmimic.yaml.
 POLICY_MAX_LINEAR_X = 0.6
 POLICY_MAX_ANGULAR_Z = 0.8
 
+EXIT_OK = 0
+EXIT_FAILED = 1
 EXIT_STOPPED = 130
 
 ASK_MAX_FRAME_AGE = 2.0  # s, a question is answered only from a picture this recent
+STARTUP_FRAME_AGE = 2.0  # s, a drive starts only once every camera topic is this recent
+CAMERA_TOPICS = {'rgb': 'color_topic', 'depth': 'depth_topic', 'info': 'camera_info_topic'}
 
 PARAMETERS = {
     # Runtime flags
@@ -68,7 +70,6 @@ PARAMETERS = {
     # Astra
     'model': DEFAULT_MODEL,
     'reasoning_effort': DEFAULT_REASONING_EFFORT,
-    'ask_reasoning_effort': DEFAULT_ASK_REASONING_EFFORT,
     'service_tier': DEFAULT_SERVICE_TIER,
     'vision_timeout': 15.0,
     'vision_retries': 1,
@@ -165,10 +166,6 @@ class ErGotoNode(Node):
         self._validate_parameters()
 
         p = self.p
-        self._wave_client = (self.create_client(SetBool, '/inference_node/wave')
-                             if p['voice'] and not p['dry_run'] else None)
-        self._wave_requested = False
-        self.commands = queue.Queue()  # prompt lines, interactive mode
         self._told_operator = False
         self.tuning = control.Tuning(
             stop_dist=p['stop_dist'], arrive_tol=p['arrive_tol'], align_tol=p['align_tol'],
@@ -202,8 +199,7 @@ class ErGotoNode(Node):
 
         self.pointer = VisionPointer(
             model=p['model'], reasoning_effort=p['reasoning_effort'], service_tier=p['service_tier'],
-            timeout=p['vision_timeout'], retries=p['vision_retries'],
-            ask_reasoning_effort=p['ask_reasoning_effort'])
+            timeout=p['vision_timeout'], retries=p['vision_retries'])
 
         self._watchdog_stop = threading.Event()
         self._watchdog = threading.Thread(target=self._watchdog_loop, daemon=True)
@@ -260,6 +256,13 @@ class ErGotoNode(Node):
         with self._state_lock:
             return self._frames.get(key)
 
+    def _fresh(self, key, max_age):
+        """The newest frame of key if it arrived within max_age s, else None."""
+        frame = self._frame(key)
+        if frame is not None and time.monotonic() - frame.received <= max_age:
+            return frame
+        return None
+
     # ------------------------------------------------------------- publishing
 
     def _twist(self, linear_x=0.0, angular_z=0.0):
@@ -285,42 +288,6 @@ class ErGotoNode(Node):
                 return
             if i + 1 < count:
                 time.sleep(interval)
-
-    def _set_wave(self, enabled):
-        client = self._wave_client
-        if client is None or not client.service_is_ready():
-            raise RuntimeError('Wave service unavailable. Start the RPO with BeyondMimic.')
-        # The executor runs on a separate thread. Bound the wait on a lost server.
-        done = threading.Event()
-        future = client.call_async(SetBool.Request(data=enabled))
-        if enabled:
-            self._wave_requested = True  # a lost acknowledgement still needs cancellation
-        future.add_done_callback(lambda _: done.set())
-        if not done.wait(1.0):
-            client.remove_pending_request(future)
-            raise RuntimeError('Timed out waiting for the wave service')
-        result = future.result()
-        if not result.success:
-            if enabled:
-                self._wave_requested = False
-            raise RuntimeError(result.message)
-
-    def start_wave(self):
-        if self.p['dry_run']:
-            self.get_logger().info('Dry run: would play policy_wave.onnx')
-            return 'wave simulated'
-        try:
-            self._set_wave(True)
-        except Exception:
-            self.cancel_wave()
-            raise
-        self.get_logger().info('Started policy_wave.onnx')
-        return 'wave started'
-
-    def cancel_wave(self):
-        if self._wave_requested:
-            self._set_wave(False)
-            self._wave_requested = False
 
     def _send(self, linear_x, angular_z):
         """Publish one control-loop command and feed the watchdog."""
@@ -362,12 +329,11 @@ class ErGotoNode(Node):
 
         The obstacle check is off when obstacle_dist is 0.
         """
-        now = time.monotonic()
-        depth, rgb = self._frame('depth'), self._frame('rgb')
         max_age = self.p['max_frame_age']
-        if depth is None or now - depth.received > max_age:
+        depth = self._fresh('depth', max_age)
+        if depth is None:
             return f'depth frames older than {max_age:.1f} s'
-        if rgb is None or now - rgb.received > max_age:
+        if self._fresh('rgb', max_age) is None:
             return f'RGB frames older than {max_age:.1f} s'
         if self.p['obstacle_dist'] > 0.0:
             blocked, nearest = self._obstacle(depth.msg)
@@ -392,33 +358,31 @@ class ErGotoNode(Node):
                                         msg.is_bigendian, msg.data)
         return geometry.depth_to_meters(depth, self.p['depth_scale'])
 
-    def wait_for_camera(self, max_age=2.0, check_command=lambda: None):
-        """Wait until colour, depth and camera_info have all arrived within max_age s."""
+    def _wait_until(self, ready, check_command):
+        """Poll ready() until it is true or startup_timeout passes; returns whether it did."""
         deadline = time.monotonic() + self.p['startup_timeout']
-        topics = {'rgb': 'color_topic', 'depth': 'depth_topic', 'info': 'camera_info_topic'}
+        while time.monotonic() < deadline:
+            check_command()
+            if ready():
+                return True
+            time.sleep(0.1)
+        return False
 
+    def wait_for_camera(self, check_command):
+        """Wait until colour, depth and camera_info have all arrived recently."""
         def fresh(key):
-            frame = self._frame(key)
-            return frame is not None and time.monotonic() - frame.received <= max_age
+            return self._fresh(key, STARTUP_FRAME_AGE) is not None
 
-        while time.monotonic() < deadline:
-            check_command()
-            if all(fresh(k) for k in topics):
-                return
-            time.sleep(0.1)
-        missing = [self.p[t] for k, t in topics.items() if not fresh(k)]
-        raise RuntimeError(f'no data on {", ".join(missing)}; is the camera running?')
+        if not self._wait_until(lambda: all(map(fresh, CAMERA_TOPICS)), check_command):
+            missing = [self.p[topic] for key, topic in CAMERA_TOPICS.items() if not fresh(key)]
+            raise RuntimeError(f'no data on {", ".join(missing)}; is the camera running?')
 
-    def wait_for_robot(self, check_command=lambda: None):
+    def wait_for_robot(self, check_command):
         """Check that something (inference_node) subscribes to /cmd_vel."""
-        deadline = time.monotonic() + self.p['startup_timeout']
-        while time.monotonic() < deadline:
-            check_command()
-            if self.count_subscribers(self.cmd_topic) > 0:
-                return
-            time.sleep(0.1)
-        raise RuntimeError(f'nothing subscribes to {self.cmd_topic}; '
-                           'start tools/start_robot.sh first')
+        if not self._wait_until(lambda: self.count_subscribers(self.cmd_topic) > 0,
+                                check_command):
+            raise RuntimeError(f'nothing subscribes to {self.cmd_topic}; '
+                               'start tools/start_robot.sh first')
 
     def _frames_for(self, look):
         """RGB, depth and camera_info for a LOOK, or None until suitable frames arrive.
@@ -471,8 +435,8 @@ class ErGotoNode(Node):
         Never moves the robot and may run on any thread, also during a walk.
         Raises when there is no recent picture or Astra fails.
         """
-        rgb = self._frame('rgb')
-        if rgb is None or time.monotonic() - rgb.received > ASK_MAX_FRAME_AGE:
+        rgb = self._fresh('rgb', ASK_MAX_FRAME_AGE)
+        if rgb is None:
             raise RuntimeError(f'no camera picture in the last {ASK_MAX_FRAME_AGE:.0f} s')
         _, jpeg = self._jpeg(rgb.msg)
         started = time.monotonic()
@@ -548,7 +512,7 @@ class ErGotoNode(Node):
     # -------------------------------------------------------------- main loop
 
     def run(self, target, poll_command=lambda: None):
-        """Walk to target until it is reached or a limit is hit. Returns an exit code.
+        """Walk to target until it is reached or a limit is hit: 'arrived' or 'failed'.
 
         poll_command() is called every tick and returns a newly typed command or
         None; a command ends the walk with NewCommand.
@@ -558,11 +522,11 @@ class ErGotoNode(Node):
             self._drive(target, poll_command, approach=True)
         except control.GaveUp as exc:
             log.error(f'Gave up: {exc}')
-            return EXIT_FAILED
+            return 'failed'
         log.info(f'Arrived at "{target}"')
-        return EXIT_OK
+        return 'arrived'
 
-    def find(self, target, poll_command=lambda: None):
+    def find(self, target, poll_command):
         """Turn on the spot until target is in view, then face it. Never walks.
 
         Returns the outcome to report: 'found' (with the distance when depth is
@@ -689,20 +653,20 @@ def _read_commands(commands):
 
 
 def repl(node, first_line=''):
-    """Walk to each typed target until "quit". Returns an exit code."""
-    log = node.get_logger()
-    log.info(HELP)
-    threading.Thread(target=_read_commands, args=(node.commands,), daemon=True).start()
+    """Walk to each typed target until "quit"."""
+    node.get_logger().info(HELP)
+    lines = queue.Queue()
+    threading.Thread(target=_read_commands, args=(lines,), daemon=True).start()
 
     def get_command(timeout=0):
         try:
-            line = node.commands.get(timeout=timeout)
+            line = lines.get(timeout=timeout)
         except queue.Empty:
             return None
         return Command(*control.parse_command(line))
 
     first = Command(*control.parse_command(first_line)) if first_line else None
-    return command_loop(node, get_command, pending=first, help_text=HELP)
+    command_loop(node, get_command, pending=first, help_text=HELP)
 
 
 def _report(node, message, warning=False):
@@ -743,12 +707,15 @@ def main(args=None):
             camera = node.video_frame if node.p['continuous_vision'] else None
             voice = VoiceSession(node.get_logger(), node.ask, camera)
             voice.start()
-            exit_code = command_loop(node, voice.commands.get, voice.commands.report)
+            command_loop(node, voice.commands.get, voice.commands.report)
+            exit_code = EXIT_OK
         elif node.p['interactive']:
             # A first command may follow the executable: er_goto_node walk to the chair --ros-args
-            exit_code = repl(node, ' '.join(remove_ros_args(args)[1:]) or node.p['target'])
+            repl(node, ' '.join(remove_ros_args(args)[1:]) or node.p['target'])
+            exit_code = EXIT_OK
         else:
-            exit_code = node.run(control.extract_target(node.p['target']))
+            status = node.run(control.extract_target(node.p['target']))
+            exit_code = EXIT_OK if status == 'arrived' else EXIT_FAILED
     except StopRequested as exc:
         exit_code = EXIT_STOPPED
         _report(node, f'{exc} received, stopping', warning=True)
@@ -759,10 +726,6 @@ def main(args=None):
         if node is not None:
             node.stop_watchdog()
             node.publish_zero(count=10)
-            try:
-                node.cancel_wave()
-            except Exception as exc:
-                node.get_logger().error(f'Wave cancellation failed: {exc}')
             node.get_logger().info(f'Published zero; exiting with code {exit_code}')
         if voice is not None:
             voice.close()

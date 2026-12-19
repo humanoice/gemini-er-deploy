@@ -9,8 +9,11 @@ from dataclasses import dataclass
 
 DEFAULT_MODEL = 'gpt-6.3-astra'
 DEFAULT_REASONING_EFFORT = 'medium'
-DEFAULT_ASK_REASONING_EFFORT = 'medium'
 DEFAULT_SERVICE_TIER = 'fast'
+
+# No brotli: the SDK's HTTP client needs brotli >= 1.2.0 to decode it and the X5's
+# system python3-brotli is 1.0.9, which fails with a TypeError on every answer.
+OPENAI_HEADERS = {'Accept-Encoding': 'gzip, deflate'}
 
 PROMPT_TEMPLATE = (
     'Point inside the visible part of the {target}. '
@@ -98,8 +101,7 @@ class VisionPointer:
     """Locate a target in a JPEG, or answer a question about it, using the OpenAI Responses API."""
 
     def __init__(self, model=DEFAULT_MODEL, reasoning_effort=DEFAULT_REASONING_EFFORT,
-                 service_tier=DEFAULT_SERVICE_TIER, timeout=15.0, retries=1, api_key=None,
-                 ask_reasoning_effort=DEFAULT_ASK_REASONING_EFFORT):
+                 service_tier=DEFAULT_SERVICE_TIER, timeout=15.0, retries=1, api_key=None):
         try:
             import openai
         except ImportError as exc:
@@ -109,38 +111,33 @@ class VisionPointer:
         if not api_key:
             raise VisionFatalError('OPENAI_API_KEY is not set (see .env.example)')
 
-        # No brotli: the SDK's HTTP client needs brotli >= 1.2.0 to decode it and the X5's
-        # system python3-brotli is 1.0.9, which fails with a TypeError on every answer.
         self._client = openai.OpenAI(api_key=api_key, timeout=timeout, max_retries=retries,
-                                     default_headers={'Accept-Encoding': 'gzip, deflate'})
+                                     default_headers=OPENAI_HEADERS)
         self._openai = openai
         self._model = model
         self._reasoning_effort = reasoning_effort
-        self._ask_reasoning_effort = ask_reasoning_effort
         self._service_tier = service_tier
 
     def point(self, jpeg_bytes, target):
         """Return (points, raw_text), with an empty list when the target is absent."""
-        text = self._request(jpeg_bytes, PROMPT_TEMPLATE.format(target=target),
-                             self._reasoning_effort)
+        text = self._request(jpeg_bytes, PROMPT_TEMPLATE.format(target=target))
         return parse_points(text), text
 
     def ask(self, jpeg_bytes, question):
         """Return a short answer to a question about the picture."""
-        text = self._request(jpeg_bytes, ASK_TEMPLATE.format(question=question),
-                             self._ask_reasoning_effort)
+        text = self._request(jpeg_bytes, ASK_TEMPLATE.format(question=question))
         if not text or not text.strip():
             raise VisionError('OpenAI answered with no text')
         return text.strip()
 
-    def _request(self, jpeg_bytes, prompt, reasoning_effort):
+    def _request(self, jpeg_bytes, prompt):
         """The model's text answer to prompt about the picture."""
         jpeg = base64.b64encode(jpeg_bytes).decode('ascii')
         try:
             response = self._client.responses.create(
                 model=self._model,
                 service_tier=self._service_tier,
-                reasoning={'effort': reasoning_effort},
+                reasoning={'effort': self._reasoning_effort},
                 store=False,
                 input=[{'role': 'user', 'content': [
                     {'type': 'input_text', 'text': prompt},

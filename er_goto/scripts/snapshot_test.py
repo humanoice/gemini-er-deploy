@@ -26,7 +26,7 @@ sys.path.insert(0, str(PACKAGE_ROOT))
 
 from er_goto import control  # noqa: E402
 from er_goto.vision_client import (  # noqa: E402
-    DEFAULT_ASK_REASONING_EFFORT, DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, DEFAULT_SERVICE_TIER,
+    DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, DEFAULT_SERVICE_TIER,
     ResponseParseError, VisionError, VisionPointer, point_to_pixel)
 
 
@@ -73,9 +73,7 @@ def main():
     parser.add_argument('--out', type=Path, default=Path('snapshot_out'),
                         help='directory for annotated copies (default: ./snapshot_out)')
     parser.add_argument('--model', default=DEFAULT_MODEL)
-    parser.add_argument('--reasoning-effort', '--thinking-level',
-                        help=f'default: {DEFAULT_REASONING_EFFORT} for --target, '
-                             f'{DEFAULT_ASK_REASONING_EFFORT} for --ask')
+    parser.add_argument('--reasoning-effort', default=DEFAULT_REASONING_EFFORT)
     parser.add_argument('--service-tier', default=DEFAULT_SERVICE_TIER)
     parser.add_argument('--timeout', type=float, default=15.0, help='seconds per request')
     parser.add_argument('--width', type=int, default=640,
@@ -84,10 +82,7 @@ def main():
 
     load_dotenv(REPO_ROOT / '.env')
     target = control.extract_target(args.target) if args.target else None
-    pointer = VisionPointer(model=args.model,
-                            reasoning_effort=args.reasoning_effort or DEFAULT_REASONING_EFFORT,
-                            ask_reasoning_effort=(args.reasoning_effort
-                                                  or DEFAULT_ASK_REASONING_EFFORT),
+    pointer = VisionPointer(model=args.model, reasoning_effort=args.reasoning_effort,
                             service_tier=args.service_tier,
                             timeout=args.timeout, retries=0)
     if target:

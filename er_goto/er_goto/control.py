@@ -106,6 +106,11 @@ def locate(pose, point):
     return _wrap(math.atan2(dy, dx) - pose.yaw), math.hypot(dx, dy)
 
 
+def turn_rate(bearing, tuning):
+    """angular_z toward bearing: k_turn * bearing, capped at turn_speed."""
+    return min(max(tuning.k_turn * bearing, -tuning.turn_speed), tuning.turn_speed)
+
+
 def pursue(bearing, distance, tuning):
     """Velocity toward a target at bearing (rad, + = left) and distance (m, None = unknown).
 
@@ -115,7 +120,7 @@ def pursue(bearing, distance, tuning):
     LOOK that confirms it usually passes.
     """
     t = tuning
-    angular_z = min(max(t.k_turn * bearing, -t.turn_speed), t.turn_speed)
+    angular_z = turn_rate(bearing, t)
     bearing_text = f'bearing {math.degrees(bearing):+.1f} deg'
     if distance is not None and distance <= t.stop_dist:
         if abs(bearing) <= t.align_tol / 2:
@@ -257,7 +262,7 @@ class Navigator:
                 self.mode = DONE
                 self._log(f'DONE: facing the target, bearing {math.degrees(bearing):+.1f} deg')
                 return Command(done=True)
-            return Command(angular_z=min(max(t.k_turn * bearing, -t.turn_speed), t.turn_speed))
+            return Command(angular_z=turn_rate(bearing, t))
         step = pursue(bearing, distance, t)
         if step.action == DONE:
             return self._stand(now, f'reached by dead reckoning ({step.reason}), confirming')

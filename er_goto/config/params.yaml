@@ -6,8 +6,7 @@ er_goto:
   ros__parameters:
     # Astra
     model: "gpt-6.3-astra"
-    reasoning_effort: "medium"
-    ask_reasoning_effort: "medium"  # for spoken questions about the picture
+    reasoning_effort: "medium"     # for pointing and for spoken questions about the picture
     service_tier: "fast"
     vision_timeout: 15.0         # s per request
     vision_retries: 1            # extra attempts on timeout / server error / 429

@@ -83,7 +83,7 @@ def test_duplex_media_and_session_lifecycle(monkeypatch, with_camera):
             assert started.is_set()
             camera.assert_not_called()
             audio.start.assert_not_called()
-            conversation = asyncio.create_task(_conversation(peer, VoiceCommands(), log))
+            conversation = asyncio.create_task(_conversation(peer, VoiceCommands(), log, Mock()))
             try:
                 frame = await asyncio.wait_for(tracks['audio'].recv(), 3)
                 assert frame.sample_rate == 48000 and uploaded.is_set()

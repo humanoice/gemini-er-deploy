@@ -3,15 +3,10 @@
 
 from typing import NamedTuple, Optional
 
-EXIT_OK = 0
-EXIT_FAILED = 1
-WALK_ACTIONS = ('go', 'go_and_wave')
-
 
 class Command(NamedTuple):
-    action: str
+    action: str  # 'go', 'find', 'stop', 'help' or 'quit'
     target: Optional[str]
-    offset: Optional[int] = None  # originating GPT-Live delegation time
 
 
 class NewCommand(Exception):
@@ -22,50 +17,15 @@ class NewCommand(Exception):
         self.command = command
 
 
-def _walk(node, command, get_command, report):
-    greeting = command if command.action == 'go_and_wave' else None
+def _navigate(node, command, get_command, report):
+    """Walk to (go) or turn to find (find) command.target, then report the outcome.
 
-    def poll():
-        nonlocal greeting
-        incoming = get_command()
-        if incoming and incoming.action == 'wave':
-            greeting = incoming._replace(target=command.target)
-            return None
-        return incoming
-
+    An outcome superseded by a newer command is still reported; voice mode speaks
+    only the outcome of its current command.
+    """
+    drive = node.find if command.action == 'find' else node.run
     try:
-        node.cancel_wave()
-        code = node.run(command.target, poll)
-    except NewCommand:
-        raise
-    except Exception as exc:
-        node.get_logger().error(f'{type(exc).__name__}: {exc}')
-        code = EXIT_FAILED
-    finally:
-        node.publish_zero(count=10)
-
-    # A stop or replacement can arrive while the final zeroes are being sent.
-    incoming = poll() if command.offset is not None else None
-    if incoming:
-        raise NewCommand(incoming)
-    if code != EXIT_OK:
-        status = 'failed'
-    elif greeting is None:
-        status = 'arrived'
-    else:
-        try:
-            status = node.start_wave()
-        except Exception as exc:
-            node.get_logger().error(f'Arrived but could not wave: {exc}')
-            status = 'arrived, wave failed'
-    report(greeting or command, status)
-
-
-def _find(node, command, get_command, report):
-    """Turn on the spot until the target is in view. Never walks."""
-    try:
-        node.cancel_wave()
-        status = node.find(command.target, get_command)
+        status = drive(command.target, get_command)
     except NewCommand:
         raise
     except Exception as exc:
@@ -73,15 +33,12 @@ def _find(node, command, get_command, report):
         status = 'failed'
     finally:
         node.publish_zero(count=10)
-
-    # A stop or replacement can arrive while the final zeroes are being sent.
-    incoming = get_command() if command.offset is not None else None
-    if incoming:
-        raise NewCommand(incoming)
     report(command, status)
 
 
-def command_loop(node, get_command, report=lambda command, status: None, pending=None, help_text=None):
+def command_loop(node, get_command, report=lambda command, status: None, pending=None,
+                 help_text=None):
+    """Run pending, then commands until 'quit'. get_command(timeout) returns a Command or None."""
     log = node.get_logger()
     while True:
         command = pending or get_command(0.25)
@@ -90,24 +47,15 @@ def command_loop(node, get_command, report=lambda command, status: None, pending
             continue
         try:
             if command.action == 'quit':
-                return EXIT_OK
+                return
             if command.action == 'help':
                 log.info(help_text)
             elif command.action == 'stop':
                 node.publish_zero()
-                node.cancel_wave()
                 log.info('Stopped. Waiting for the next command')
                 report(command, 'stopped')
-            elif command.action == 'wave':
-                node.publish_zero()
-                pending = get_command()
-                if pending is None:
-                    report(command, node.start_wave())
-            elif command.action == 'find':
-                _find(node, command, get_command, report)
-                log.info('Waiting for the next command')
-            elif command.action in WALK_ACTIONS:
-                _walk(node, command, get_command, report)
+            elif command.action in ('go', 'find'):
+                _navigate(node, command, get_command, report)
                 log.info('Waiting for the next command')
         except NewCommand as exc:
             log.info(f'Leaving "{command.target}" for a new command')

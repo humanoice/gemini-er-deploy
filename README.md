@@ -105,7 +105,6 @@ Stop the dry run and its topic monitor with **Ctrl+C**. Confirm manual walking a
 | WebRTC startup timeout | Install the versions in `er_goto/requirements-voice.txt` and check that the network allows outbound UDP to the OpenAI media servers. |
 | Camera busy or no frames | Check `log/er_camera_session.log` and the USB 3 connection. Stop any parkour camera sessions from `tools/start_camera.sh`, then retry the voice launcher with `--restart-camera`. |
 | Speech works but the target is missed | With the robot off, run `./tools/start_er_goto.sh --dry-run --debug-images`. At `er_goto>`, type `walk to the red chair`, then `stop` or `quit`. Inspect Astra’s annotated frames under `~/er_goto_debug/`. For typed live control, use `./tools/start_er_goto.sh` after the same gamepad startup and handoff. |
-| Wave unavailable or refused | From a ROS shell with the workspace sourced, run `ros2 service type /inference_node/wave`. Expect `std_srvs/srv/SetBool`. If missing, check the patch is present and start the RPO with BeyondMimic. If refused, confirm inference is running in walking mode and the log says `Controlled by /cmd_vel`. |
 | Need the robot log | Run `screen -r inference_session`. Press **Ctrl+A**, then **D** to detach. |
 
 ## Repository map
