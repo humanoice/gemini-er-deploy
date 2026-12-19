@@ -1,0 +1,7 @@
+openai>=3.74.1
+sounddevice
+# ROS Humble uses Python 3.10. aiortc 1.15 with cryptography 51 times out
+# during the GPT-Live DTLS handshake. Newer aiortc requires Python 3.11.
+aiortc==1.15.0 ; python_version < "3.11"
+cryptography<51 ; python_version < "3.11"
+aiortc>=1.17.2,<2 ; python_version >= "3.11"

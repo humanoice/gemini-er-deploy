@@ -30,7 +30,7 @@ show_usage() {
     echo "Run tools/start_robot.sh (RPO BeyondMimic) first; after this script starts,"
     echo "press Y on the gamepad to hand control to /cmd_vel."
     echo
-    echo "  --voice           listen and speak using the reSpeaker"
+    echo "  --voice           use GPT-Live with reSpeaker audio and RealSense video"
     echo "  --dry-run         publish to /cmd_vel_test instead of /cmd_vel (robot not needed)"
     echo "  --debug-images    save each LOOK frame with the Astra point to ~/er_goto_debug"
     echo "  --restart-camera  restart the er_camera_session camera before running"
@@ -179,8 +179,8 @@ if [ "$VOICE" = true ]; then
         print_error "Start voice mode without a first target, then speak your command."
         exit 1
     fi
-    if ! python3 -c "import sounddevice; from websockets.asyncio.client import connect"; then
-        print_error "Install the voice dependencies listed in er_goto/README.md."
+    if ! python3 -c "import sounddevice, aiortc, av; from openai.resources.live import AsyncLive; av.Codec('libx264', 'w')"; then
+        print_error "Install voice dependencies with python3 -m pip install --user -r er_goto/requirements-voice.txt"
         exit 1
     fi
 fi

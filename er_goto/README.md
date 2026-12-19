@@ -18,7 +18,7 @@ Astra never outputs velocities: local code turns its point into motion. A LOOK t
 | --- | --- |
 | `er_goto/node.py` | ROS node: camera subscriptions, `/cmd_vel` publisher, state machine, watchdog, signal handling, `er_goto>` prompt |
 | `er_goto/vision_client.py` | Astra call with timeout and retry, JSON parsing (code fences), `[y, x]` to pixel |
-| `er_goto/scene.py` | Background camera observations, local change detection and expiry for GPT-Live |
+| `er_goto/live_webrtc.py` | GPT-Live connection, microphone and speaker audio, H.264 video and event channel |
 | `er_goto/geometry.py` | Image decoding, pixel to bearing/distance, obstacle check (pure functions) |
 | `er_goto/control.py` | Dead reckoning, pursuit law, STAND / PURSUE / SEARCH state machine (`Navigator`), prompt and command-to-target parsing (no ROS) |
 | `config/realsense_d435i_rgbd.yaml` | RealSense config: colour on, depth aligned to colour, 640x480 at 15 fps |
@@ -53,12 +53,12 @@ Install the voice dependencies in the Python environment used by the ROS node:
 
 ```bash
 sudo apt install -y libportaudio2
-python3 -m pip install --user sounddevice 'websockets>=14,<17'
+python3 -m pip install --user -r er_goto/requirements-voice.txt
 python3 -m sounddevice
 ./tools/start_er_goto.sh --voice --dry-run
 ```
 
-The launcher selects a duplex device named reSpeaker or XVF3800. If discovery is ambiguous, set `RESPEAKER_DEVICE` to the exact index from `python3 -m sounddevice`. Once the log says GPT-Live is listening, speak naturally. GPT-Live handles the language, including switches during conversation. Microphone audio goes to OpenAI for the duration of the session. GPT-Live delegates to a Responses backend with three tools: `walk_to` for explicit movement requests and stops, `find` to turn on the spot until a target is in view, and `look` for questions that need a fresh frame. By default Astra also receives a camera image every four seconds during idle voice mode, including silence and dry runs. [GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation)
+The launcher selects a duplex device named reSpeaker or XVF3800. If discovery is ambiguous, set `RESPEAKER_DEVICE` to the exact index from `python3 -m sounddevice`. Once the log says GPT-Live is listening, speak naturally. GPT-Live handles the language, including switches during conversation. Microphone audio goes to OpenAI for the duration of the session. GPT-Live delegates to a Responses backend with three tools: `walk_to` for explicit movement requests and stops, `find` to turn on the spot until a target is in view, and `look` for questions that need a fresh frame. **By default, GPT-Live 1.2 receives live RGB video during silence, movement and dry runs.** [GPT-Live delegation](https://developers.openai.com/api/docs/guides/live-delegation)
 
 With the robot off and the camera running, check the following on `/cmd_vel_test`:
 
@@ -67,16 +67,16 @@ With the robot off and the camera running, check the following on `/cmd_vel_test
 3. Ask Noina to stop walking during pursuit and while Astra is processing an image. Verify zero velocity followed by silence on the topic. Time the spoken command to the first zero separately from the locally accepted stop to the first zero (one control tick during pursuit).
 4. Unplug the mic or disconnect the network mid-walk. After the failure is detected the node publishes zero and exits. Restart the script and verify it waits for a fresh spoken command.
 5. Say “Walk to the chair.” Simulate arrival by bringing the camera to the configured stopping distance. Voice waving is off, so `policy_wave.onnx` is never requested.
-6. Wait for `Background camera view updated`. Check for silence until you ask “What do you see?” Expect a direct answer. Ask about a missing object or explicitly request a recheck and expect a `look` call and `ASK` log. Turn the camera to a different scene and check for expiry and a new description. Ask during pursuit and verify the pursuit continues.
+6. Wait for `GPT-Live video streaming (H.264)`. Ask “What do you see?” and expect a direct answer. Change the scene and ask again. Request an explicit recheck and expect a `look` call and an `ASK` log. Ask during pursuit and verify the pursuit continues.
 7. Ask Noina to find an object. Only turn commands appear (`linear.x` stays 0). Turn the camera toward the object between looks and verify the search ends with `found`; leave it out of view and verify `not found` after `max_search` looks. Ask her to stop during a search.
 
 ### Seeing and finding
 
-When `continuous_vision` is enabled, the voice session sends the latest RGB frame to Astra every `scene_interval` seconds (4 by default). At most `scene_max_inflight` requests (2) run in parallel. The application keeps the observation in memory and sends changed descriptions to GPT-Live as silent context. It saves no background images. Set `continuous_vision: false` in `config/params.yaml` before startup for on-demand vision only.
+Voice mode uses one [GPT-Live WebRTC connection](https://developers.openai.com/api/docs/guides/voice-webrtc?api=live) for duplex audio, send-only H.264 video and tool events. The X5 needs outbound UDP connectivity. Install the voice requirements even if you used the old WebSocket version. They include the OpenAI Live SDK and a Python 3.10 compatibility constraint for the WebRTC handshake.
 
-After `scene_max_age` seconds (4 from capture), loss of camera input or a large change in the thumbnail, the node tells GPT-Live the old view has expired. Small changes may escape detection. Request a fresh look for details, reading, precise counts or changes. Omitted items require a fresh check. GPT-Live decides whether to use an observation, so verify the result in conversation.
+With `continuous_vision: true`, the node streams the latest RealSense color image at up to 10 fps. It skips duplicate frames and pauses video when the image is older than `max_frame_age` (0.5 s by default). It tells GPT-Live when the feed becomes unavailable or resumes. GPT-Live samples the stream and can miss quick changes or fine text. Ask for a fresh check when details matter.
 
-By default `scene_pause_during_motion` suspends new background requests throughout a walk or search. The session invalidates the view when a command starts and refreshes from a new frame after it ends. Navigation always uses its own Astra localization and aligned depth.
+Set `continuous_vision: false` in `config/params.yaml` before startup to omit the video track and delegate camera questions to `look`. In either mode Astra receives pictures only for requested checks, searches and navigation. Navigation continues to use Astra localization and aligned depth.
 
 `look` never enters the command queue, so it cannot replace or interrupt a walk. It sends the newest RGB frame (at most 2 s old) and the question to Astra at `ask_reasoning_effort` on its own thread. The tool call returns at once and the answer follows as spoken commentary, so a spoken stop never waits behind a camera question. Only the newest question is answered aloud.
 
@@ -149,7 +149,7 @@ Each stage must pass before the next; never skip to the floor test.
 
 | Stage | Setup | Pass criteria |
 | --- | --- | --- |
-| 1. Unit tests | Laptop, no ROS: `cd er_goto && python3 -m pytest test` | All pass |
+| 1. Unit tests | Laptop, no ROS: `cd er_goto && python3 -m pip install -r requirements-voice.txt numpy pytest && python3 -m pytest test` | All pass |
 | 2. Snapshot | Laptop, saved room photos: `python3 er_goto/scripts/snapshot_test.py --target chair photos/*.jpg`, then `--ask "what do you see?"` and `--ask "do you see a chair?"` in place of `--target chair` | Chair marked correctly on 5 of 5 photos; answers match the photos; median latency recorded for both |
 | 3. Camera dry run | RDK X5 + camera, robot off: `./tools/start_er_goto.sh --dry-run --debug-images chair` | Holding the camera, bearing sign and distance (within about 15 % of a tape measure) are correct; commands stream at about `publish_rate` on `/cmd_vel_test` only (`ros2 topic hz /cmd_vel_test`). Nothing moves, so dead reckoning drifts: expect PURSUE / STAND cycles rather than DONE (the progress check is off in a dry run). Typing `walk to the lady` mid-run logs `Leaving "chair"`, stands and looks for the lady (new debug folder); `stop` publishes zero and `/cmd_vel_test` goes quiet; `quit`, Ctrl+D and Ctrl+C exit and the terminal still echoes |
 | 4. Crane | Robot hanging, BeyondMimic running, Y pressed | Legs step in the commanded direction and keep stepping while Astra thinks; Ctrl+C or `stop` mid-walk returns the legs to stepping in place, and a new target typed mid-walk stops them before turning; `kill -9` mid-walk keeps the last command until the operator presses Y |

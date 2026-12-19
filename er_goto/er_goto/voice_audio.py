@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Full-duplex USB audio through the XVF3800 (16 kHz USB firmware)."""
 
-from contextlib import suppress
 import os
 import queue
 import threading
@@ -66,14 +65,10 @@ class RobotAudio:
         if self.input is None:
             self.input = queue.Queue(maxsize=25)
         try:
-            chunks = [self.input.get(timeout=0.5)]
+            # One 20 ms block per Opus frame. Queued reads return immediately.
+            return self.input.get(timeout=0.5)
         except queue.Empty as exc:
             raise RuntimeError('reSpeaker microphone stopped delivering audio') from exc
-        # Take the whole backlog: one block per call cannot catch up once the CPU is busy.
-        with suppress(queue.Empty):
-            while True:
-                chunks.append(self.input.get_nowait())
-        return b''.join(chunks)
 
     def play(self, pcm):
         with self.lock:

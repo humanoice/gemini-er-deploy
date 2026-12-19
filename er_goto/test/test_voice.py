@@ -2,14 +2,12 @@
 """Exercise voice navigation with simulated audio, Live events and a stationary robot."""
 
 import asyncio
-import base64
 import json
 import logging
 import queue
 import sys
 import threading
-import time
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import numpy as np
 import pytest
@@ -145,57 +143,31 @@ def test_mic_ignores_startup_burst_but_fails_on_live_overflow(monkeypatch):
             audio.read()
 
 
-def test_read_takes_the_whole_microphone_backlog():
+def test_read_keeps_queued_opus_frames_separate():
     audio = RobotAudio()
     audio.error = None
     audio.stream = Mock(active=True)
     audio.input = queue.Queue()
     for block in (b'\x01\x00', b'\x02\x00', b'\x03\x00'):
         audio.input.put(block)
-    assert audio.read() == b'\x01\x00\x02\x00\x03\x00'
+    assert [audio.read() for _ in range(3)] == [b'\x01\x00', b'\x02\x00', b'\x03\x00']
     assert audio.input.empty()
 
 
-def test_live_session_streams_audio_and_delivers_actual_navigation_outcome():
-    async def exercise():
-        sent = []
-        inbox = asyncio.Queue()
-        commands = VoiceCommands()
-        pcm = b'\x01\x00' * 320
-        audio = Mock()
-        audio.read.return_value = pcm
+def test_live_session_delivers_only_current_navigation_outcome():
+    def report(commands):
+        command = commands.get()
+        if command.action == 'stop':
+            commands.report(search[0], 'found')
+            commands.report(command, 'stopped')
+        else:
+            search.append(command)
 
-        class Socket:
-            async def send(self, raw):
-                event = json.loads(raw)
-                sent.append(event)
-                if event['type'] == 'session.start':
-                    inbox.put_nowait({'type': 'session.started'})
-                elif event['type'] == 'session.input_audio.append' and len(sent) == 2:
-                    inbox.put_nowait({'type': 'session.output_audio.delta', 'delta': event['audio']})
-                    inbox.put_nowait(delegation(5))
-                    inbox.put_nowait(call(5, 'abc', args('go', 'chair')))
-                elif event['type'] == 'response.create':
-                    commands.report(commands.get(), 'arrived')
-                elif event['type'] == 'session.commentary.append':
-                    inbox.put_nowait({'type': 'session.closed'})
-
-            async def recv(self):
-                return json.dumps(await inbox.get())
-
-            def __aiter__(self):
-                return self
-
-            __anext__ = recv
-
-        with pytest.raises(ConnectionError, match='closed'):
-            await asyncio.wait_for(_conversation(Socket(), audio, commands, logging.getLogger()), 2)
-        audio.play.assert_called_once_with(pcm)
-        assert base64.b64decode(sent[1]['audio']) == pcm
-        comment = next(e for e in sent if e['type'] == 'session.commentary.append')
-        assert json.loads(comment['content']) == {'target': 'chair', 'navigation': 'arrived'}
-
-    asyncio.run(exercise())
+    search = []
+    sent, _ = converse([delegation(5), call(5, 'a', find_args('chair'), name='find'),
+                        call(5, 'b', args('stop'))], None, on_reply=report)
+    assert outputs(sent) == ['accepted', 'accepted']
+    assert comments(sent) == [{'target': '', 'navigation': 'stopped'}]
 
 
 def test_stop_interrupts_navigation_before_reporting_stopped():
@@ -220,79 +192,27 @@ def test_stop_interrupts_navigation_before_reporting_stopped():
     assert actions == ['zero', 'zero', 'stopped']
 
 
-def test_missing_microphone_frames_end_session():
-    async def exercise():
-        class OpenSocket:
-            async def send(self, raw):
-                pass
-
-            async def recv(self):
-                return '{"type":"session.started"}'
-
-            def __aiter__(self):
-                return self
-
-            async def __anext__(self):
-                await asyncio.Event().wait()
-
-        audio = Mock()
-        audio.read.side_effect = RuntimeError('microphone disconnected')
-        log = Mock()
-        with pytest.raises(RuntimeError, match='microphone disconnected'):
-            await asyncio.wait_for(_conversation(OpenSocket(), audio, VoiceCommands(), log), 1)
-        log.info.assert_not_called()
-    asyncio.run(exercise())
-
-
 def test_failed_session_names_its_cause_and_finishes_closing(monkeypatch):
     closed = threading.Event()
 
-    class Socket:
-        async def send(self, raw):
-            pass
+    async def finish():
+        await asyncio.sleep(0.1)
+        closed.set()
 
-        async def recv(self):
-            return '{"type":"session.started"}'
-
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            await asyncio.Event().wait()
-
-    class Connect:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return Socket()
-
-        async def __aexit__(self, *exc):
-            await asyncio.sleep(0.2)  # the close handshake outlasts the main thread's cleanup
-            closed.set()
-
-    class Audio:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            pass
-
-        def start(self):
-            pass
-
-        def read(self):
-            raise RuntimeError('microphone stream fell behind')
-
-    monkeypatch.setattr('websockets.asyncio.client.connect', Connect)
-    monkeypatch.setattr(voice, 'RobotAudio', Audio)
-    monkeypatch.setenv('OPENAI_API_KEY', 'test')
+    peer = Mock()
+    peer.connect = AsyncMock()
+    peer.close = finish
+    peer.recv = AsyncMock(side_effect=RuntimeError('microphone stream fell behind'))
+    peer.playback = peer.monitor = AsyncMock()
+    monkeypatch.setattr(voice, 'LivePeer', Mock(return_value=peer))
+    monkeypatch.setattr(voice, 'RobotAudio', MagicMock())
     log = Mock()
     session = voice.VoiceSession(log)
     session.start()
     with pytest.raises(ConnectionError, match='microphone stream fell behind'):
         session.commands.get(2)
     session.close()
+    assert 'Live video is off' in peer.connect.call_args.args[0]['instructions']
     assert closed.is_set() and not session.thread.is_alive()
     assert 'microphone stream fell behind' in log.error.call_args.args[0]
 
@@ -489,74 +409,35 @@ def test_camera_failure_during_a_search_is_reported_as_failed():
     node.publish_zero.assert_called_once_with(count=10)
 
 
-def converse(calls, look, log=None, close_after=None):
-    """Run a session that receives these tool calls; returns (sent events, commands).
-
-    The session closes after the first spoken outcome, or once close_after() holds.
-    """
+def converse(calls, look, log=None, close_after=None, on_reply=None):
+    """Run the application protocol without a network connection."""
     async def exercise():
         sent = []
         inbox = asyncio.Queue()
         commands = VoiceCommands()
-        audio = Mock()
+        for event in calls:
+            inbox.put_nowait(event)
 
-        def read():
-            time.sleep(0.005)
-            return b'\x00\x00' * 320
+        def send(event):
+            sent.append(event)
+            if event['type'] == 'response.create' and on_reply:
+                on_reply(commands)
+            if event['type'] == 'session.commentary.append' and not close_after:
+                inbox.put_nowait({'type': 'session.closed'})
 
-        audio.read.side_effect = read
-        closing = []
+        async def monitor():
+            if close_after:
+                while not close_after():
+                    await asyncio.sleep(0.005)
+                await asyncio.sleep(0.08)
+                inbox.put_nowait({'type': 'session.closed'})
 
-        class Socket:
-            async def send(self, raw):
-                event = json.loads(raw)
-                sent.append(event)
-                if event['type'] == 'session.start':
-                    inbox.put_nowait({'type': 'session.started'})
-                elif event['type'] == 'session.input_audio.append' and len(sent) == 2:
-                    for incoming in calls:
-                        inbox.put_nowait(incoming)
-                elif event['type'] == 'session.input_audio.append' and close_after:
-                    if close_after():
-                        closing.append(event)
-                    if len(closing) == 5:  # answers are sent after each microphone chunk
-                        inbox.put_nowait({'type': 'session.closed'})
-                elif event['type'] == 'session.commentary.append' and not close_after:
-                    inbox.put_nowait({'type': 'session.closed'})
-
-            async def recv(self):
-                return json.dumps(await inbox.get())
-
-            def __aiter__(self):
-                return self
-
-            __anext__ = recv
-
+        peer = Mock(send=send, recv=inbox.get, monitor=monitor, playback=AsyncMock())
         with pytest.raises(ConnectionError, match='closed'):
-            await asyncio.wait_for(_conversation(Socket(), audio, commands,
-                                                 log or logging.getLogger(), look), 5)
+            await asyncio.wait_for(_conversation(peer, commands, log or logging.getLogger(), look), 3)
         return sent, commands
 
     return asyncio.run(exercise())
-
-
-def test_audio_upload_continues_while_first_ros_log_blocks():
-    logging_started = threading.Event()
-    uploaded = threading.Event()
-    log = Mock()
-
-    def slow_log(message):
-        logging_started.set()
-        assert uploaded.wait(2), 'startup logging blocked the microphone uploader'
-
-    def on_upload():
-        if logging_started.is_set():
-            uploaded.set()
-        return uploaded.is_set()
-
-    log.info.side_effect = slow_log
-    converse([], None, log, close_after=on_upload)
-    assert uploaded.is_set()
 
 
 def outputs(sent):
@@ -622,78 +503,3 @@ def test_invalid_or_unanswerable_looks_start_nothing():
     sent, _ = converse([delegation(5), look_call(5, 'a', 'what do you see?')], None,
                        close_after=lambda: True)
     assert outputs(sent) == ['camera unavailable']
-
-
-def test_silent_scene_refresh_stop_and_shutdown_with_pending_vision():
-    from er_goto.scene import SceneFrame, SceneMonitor
-
-    async def exercise():
-        inbox = asyncio.Queue()
-        commands = VoiceCommands()
-        calls, spoken, observations = [], [], []
-        release = threading.Event()
-        audio = Mock()
-        audio.read.side_effect = lambda: time.sleep(0.005) or b'\0' * 640
-        preview = np.zeros((48, 64, 3), dtype=np.uint8)
-
-        def describe(image):
-            calls.append(image)
-            if len(calls) == 2:
-                release.wait(3)
-                return 'old view'
-            return 'chair' if len(calls) == 1 else 'desk'
-
-        scene = SceneMonitor(lambda: SceneFrame(time.monotonic(), preview, 'picture'),
-                             describe, logging.getLogger(), interval=0.2)
-
-        class Socket:
-            async def send(self, raw):
-                event = json.loads(raw)
-                kind = event['type']
-                if kind == 'session.start':
-                    inbox.put_nowait({'type': 'session.started'})
-                elif kind == 'session.thinking.append':
-                    assert event['delegation_id'] is None
-                    observations.append(event['content'])
-                    if 'expired' in event['content']:
-                        assert scene.paused
-                        inbox.put_nowait(call(1, 'b', args('stop')))
-                    elif 'desk' in event['content']:
-                        inbox.put_nowait({'type': 'session.closed'})
-                elif kind == 'session.input_audio.append' and len(calls) == 2 and not commands.current:
-                    inbox.put_nowait(delegation(1))
-                    inbox.put_nowait(call(1, 'a', '{"target":"chair"}', name='find'))
-                elif kind == 'response.create':
-                    command = commands.get()
-                    assert scene.paused
-                    if command.action == 'find':
-                        self.search = command
-                    else:
-                        assert command.action == 'stop'
-                        # Even a late result at the same offset cannot resume the camera.
-                        commands.report(self.search, 'found')
-                        commands.report(command, 'stopped')
-                elif kind == 'session.commentary.append':
-                    spoken.append(json.loads(event['content']))
-
-            async def recv(self):
-                return json.dumps(await inbox.get())
-
-            def __aiter__(self):
-                return self
-
-            __anext__ = recv
-
-        try:
-            with pytest.raises(ConnectionError, match='closed'):
-                await asyncio.wait_for(_conversation(Socket(), audio, commands,
-                                                     logging.getLogger(), scene=scene), 2)
-            assert len(observations) == 3
-            assert 'chair' in observations[0] and 'expired' in observations[1]
-            assert 'desk' in observations[2]
-            assert spoken == [{'target': '', 'navigation': 'stopped'}]
-            assert scene.inflight == 1
-        finally:
-            release.set()
-
-    asyncio.run(exercise())

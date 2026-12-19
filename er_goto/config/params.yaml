@@ -13,12 +13,8 @@ er_goto:
     vision_retries: 1            # extra attempts on timeout / server error / 429
     max_api_errors: 3            # consecutive failed LOOKs before giving up
 
-    # Voice mode only. Sends frames to Astra even while nobody is speaking.
-    continuous_vision: true      # false = only upload on a question or movement request
-    scene_interval: 4.0          # s between background requests
-    scene_max_age: 4.0           # s since capture, including inference time
-    scene_max_inflight: 2        # no backlog when the service is slow
-    scene_pause_during_motion: true  # pause during find and walk_to
+    # Voice mode streams RGB video to GPT-Live, including silence and dry runs.
+    continuous_vision: true      # false = audio only, with on-demand Astra tools
 
     # Look-while-walking loop
     stop_dist: 0.5               # m, walk until this far in front of the target

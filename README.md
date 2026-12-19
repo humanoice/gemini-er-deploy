@@ -1,6 +1,6 @@
 # Noina (น้อยหน่า)
 
-Noina gives the RoboParty RPO humanoid real-time voice conversation, spoken walking and stopping, and answers about what its camera sees. This fork of [RoboParty's deployment framework](https://github.com/Roboparty/roboparty_deploy) adds `er_goto` for the RDK X5. GPT-Live (`gpt-live-1.1`) handles conversation and delegates explicit movement requests to `walk_to`, requests to find something to `find`, and questions needing a fresh image to `look`. It can answer simple questions directly from recent camera observations. GPT-6.3 Astra locates the requested object in a RealSense image or answers the question about it, and the local ROS 2 node uses aligned depth to publish velocity commands. Voice mode listens while the session is running.
+Noina gives the RoboParty RPO humanoid real-time voice conversation, spoken walking and stopping, and answers about what its camera sees. This fork of [RoboParty's deployment framework](https://github.com/Roboparty/roboparty_deploy) adds `er_goto` for the RDK X5. GPT-Live (`gpt-live-1.2`) handles conversation and delegates explicit movement requests to `walk_to`, requests to find something to `find`, and questions needing a fresh image to `look`. It answers ordinary camera questions directly from live RealSense video over WebRTC. GPT-6.3 Astra locates the requested object in a RealSense image or answers the question about it, and the local ROS 2 node uses aligned depth to publish velocity commands. Voice mode listens while the session is running.
 
 [Run guide](https://noina-run-guide.royallake19.chatgpt.site) · [中文](README_CN.md) · [License](LICENSE)
 
@@ -17,7 +17,7 @@ ls er_goto/er_goto/vision_client.py tools/patches/inference-voice-wave.patch
 git submodule update --init --recursive
 sudo apt update
 sudo apt install -y screen python3-pip python3-opencv python3-numpy python3-pytest libportaudio2
-python3 -m pip install --user 'openai>=2' sounddevice 'websockets>=14,<17'
+python3 -m pip install --user -r er_goto/requirements-voice.txt
 python3 -m sounddevice
 ```
 
@@ -29,11 +29,11 @@ chmod 600 .env
 nano .env
 ```
 
-Set `OPENAI_API_KEY` for GPT-Live (`gpt-live-1.1`), its movement-command delegate (`gpt-6-luna`), and camera targeting (`gpt-6.3-astra`). The X5 needs internet access even in a dry run. Keep the key in the git-ignored `.env` at the root of the checkout.
+Set `OPENAI_API_KEY` for GPT-Live (`gpt-live-1.2`), its movement-command delegate (`gpt-6-luna`), and camera targeting (`gpt-6.3-astra`). The X5 needs internet access even in a dry run. Keep the key in the git-ignored `.env` at the root of the checkout.
 
 ## Run a voice dry run
 
-**Voice mode sends microphone audio and camera images to OpenAI, including in dry runs.** By default Noina sends a frame to Astra every four seconds even during silence. Set `continuous_vision: false` in [params.yaml](er_goto/config/params.yaml) before starting to send images only for questions and movement requests.
+**Voice mode streams microphone audio and live RGB video to OpenAI, including during silence, movement and dry runs.** Set `continuous_vision: false` in [params.yaml](er_goto/config/params.yaml) before starting to send images only for questions and movement requests.
 
 Keep the robot powered off and run the launcher from the repository root. The launcher builds the node, starts or reuses the RealSense `er_camera_session` in `screen`, and checks the RGB and aligned depth streams.
 
@@ -54,7 +54,7 @@ ros2 topic echo /cmd_vel_test --qos-reliability best_effort
 2. Place a red chair in view and say “Walk to the red chair.” Check that movement commands appear. Give a different destination and look for a zero command before the new pursuit.
 3. During pursuit, say “Stop walking.” Check for zero velocity followed by silence on the topic.
 4. Say “Walk to the chair.” Check the voice log for a `walk_to` call with action `go`. Say “Wave” and check that Noina declines without a tool call.
-5. Wait for `Background camera view updated`, then ask “What do you see?” Noina should answer from the current view without a `look` call. Say “Check again for a chair” and verify a `look` call and an `ASK` line. The velocity topic stays quiet.
+5. Wait for `GPT-Live video streaming (H.264)`, then ask “What do you see?” Noina should answer from the current view without a `look` call. Say “Check again for a chair” and verify a `look` call and an `ASK` line. The velocity topic stays quiet.
 6. Say “Find the chair.” Check for a `find` call. With the chair in view the search ends at once with at most a short turn. With it out of view, only turn commands appear (`linear.x` stays 0); nothing moves in a dry run, so the search ends after `max_search` looks and Noina says she could not find it. Say “Stop” during a search and check for zero velocity.
 
 ## Run on the robot
@@ -102,6 +102,7 @@ Stop the dry run and its topic monitor with **Ctrl+C**. Confirm manual walking a
 | Symptom or task | What to do |
 | --- | --- |
 | No audio or several reSpeaker devices | Run `python3 -m sounddevice`, set `RESPEAKER_DEVICE` in `.env` to the duplex device index, and restart voice mode. |
+| WebRTC startup timeout | Install the versions in `er_goto/requirements-voice.txt` and check that the network allows outbound UDP to the OpenAI media servers. |
 | Camera busy or no frames | Check `log/er_camera_session.log` and the USB 3 connection. Stop any parkour camera sessions from `tools/start_camera.sh`, then retry the voice launcher with `--restart-camera`. |
 | Speech works but the target is missed | With the robot off, run `./tools/start_er_goto.sh --dry-run --debug-images`. At `er_goto>`, type `walk to the red chair`, then `stop` or `quit`. Inspect Astra’s annotated frames under `~/er_goto_debug/`. For typed live control, use `./tools/start_er_goto.sh` after the same gamepad startup and handoff. |
 | Wave unavailable or refused | From a ROS shell with the workspace sourced, run `ros2 service type /inference_node/wave`. Expect `std_srvs/srv/SetBool`. If missing, check the patch is present and start the RPO with BeyondMimic. If refused, confirm inference is running in walking mode and the log says `Controlled by /cmd_vel`. |

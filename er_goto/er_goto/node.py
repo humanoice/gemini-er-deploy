@@ -39,7 +39,6 @@ from std_srvs.srv import SetBool
 
 from er_goto import control, geometry
 from er_goto.commands import Command, EXIT_FAILED, EXIT_OK, NewCommand, command_loop
-from er_goto.scene import SceneFrame, SceneMonitor
 from er_goto.vision_client import (DEFAULT_ASK_REASONING_EFFORT, DEFAULT_MODEL,
                                    DEFAULT_REASONING_EFFORT, DEFAULT_SERVICE_TIER,
                                    ResponseParseError, VisionError, VisionPointer, point_to_pixel)
@@ -75,12 +74,8 @@ PARAMETERS = {
     'vision_retries': 1,
     'max_api_errors': 3,
     'jpeg_quality': 90,
-    # Background observations for GPT-Live only
+    # Send the RGB stream to GPT-Live in voice mode.
     'continuous_vision': True,
-    'scene_interval': 4.0,
-    'scene_max_age': 4.0,
-    'scene_max_inflight': 2,
-    'scene_pause_during_motion': True,
     # Control
     'stop_dist': 0.5,
     'arrive_tol': 0.1,
@@ -234,7 +229,7 @@ class ErGotoNode(Node):
         for name in ('stop_dist', 'align_tol', 'k_turn', 'slow_dist', 'search_turn_time',
                      'max_blind_time', 'max_blind_dist', 'max_run_time', 'max_frame_age',
                      'watchdog_timeout', 'vision_timeout', 'publish_rate', 'startup_timeout',
-                     'depth_scale', 'scene_interval', 'scene_max_age'):
+                     'depth_scale'):
             if not p[name] > 0.0:
                 errors.append(f'{name} must be > 0')
         for name in ('arrive_tol', 'settle_time'):
@@ -251,7 +246,7 @@ class ErGotoNode(Node):
             errors.append('publish_rate too low for watchdog_timeout (need 2 periods < timeout)')
         if p['obstacle_dist'] > 0.0 and p['obstacle_dist'] >= p['stop_dist']:
             errors.append('obstacle_dist must be < stop_dist, or the target blocks the last step')
-        for name in ('max_search', 'max_iterations', 'max_api_errors', 'scene_max_inflight'):
+        for name in ('max_search', 'max_iterations', 'max_api_errors'):
             if p[name] < 1:
                 errors.append(f'{name} must be >= 1')
         if errors:
@@ -453,7 +448,8 @@ class ErGotoNode(Node):
             raise RuntimeError('JPEG encoding failed')
         return bgr, jpeg.tobytes()
 
-    def _scene_frame(self):
+    def video_frame(self):
+        """Latest fresh image for WebRTC, with its monotonic arrival time."""
         rgb = self._frame('rgb')
         if rgb is None:
             return None
@@ -466,18 +462,8 @@ class ErGotoNode(Node):
             captured = min(captured, now - delay)
         if now - captured > self.p['max_frame_age']:
             return None
-        preview = cv2.resize(self._bgr(rgb.msg), (64, 48), interpolation=cv2.INTER_AREA)
-        return SceneFrame(captured, preview, rgb.msg)
-
-    def scene_monitor(self):
-        p = self.p
-        if not p['continuous_vision']:
-            return None
-        return SceneMonitor(
-            self._scene_frame,
-            lambda msg: self.pointer.describe_scene(self._jpeg(msg)[1], p['scene_max_age']),
-            self.get_logger(), interval=p['scene_interval'], max_age=p['scene_max_age'],
-            max_inflight=p['scene_max_inflight'], pause_during_motion=p['scene_pause_during_motion'])
+        # Use the stable arrival timestamp for deduplication and RTP timing.
+        return rgb.received, self._bgr(rgb.msg)
 
     def ask(self, question):
         """Astra's short answer to a question about the newest camera picture.
@@ -754,7 +740,8 @@ def main(args=None):
         threading.Thread(target=executor.spin, daemon=True).start()
         if node.p['voice']:
             from er_goto.voice import VoiceSession
-            voice = VoiceSession(node.get_logger(), node.ask, node.scene_monitor())
+            camera = node.video_frame if node.p['continuous_vision'] else None
+            voice = VoiceSession(node.get_logger(), node.ask, camera)
             voice.start()
             exit_code = command_loop(node, voice.commands.get, voice.commands.report)
         elif node.p['interactive']:
