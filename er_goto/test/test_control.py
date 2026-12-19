@@ -325,6 +325,66 @@ def test_search_then_give_up():
         nav.missed(look, now)
 
 
+# ----------------------------------------------------------- find, never walk
+
+def face(nav, now):
+    """Tick a find until it is done; returns the turn commands it published."""
+    turns = []
+    while True:
+        command = nav.tick(now, clear)
+        if command.done:
+            return turns
+        assert command.linear_x == 0.0 and command.look is None
+        turns.append(command.angular_z)
+        now += DT
+        assert len(turns) < 200
+
+
+def test_find_faces_a_target_in_view_without_walking():
+    nav = control.Navigator(TUNING, 0.0, approach=False)
+    now, look = standing_look(nav)
+    nav.seen(look, bearing=0.5, distance=3.0, now=now + 3.0)
+    turns = face(nav, now + 3.0)
+    assert turns and all(0.0 < turn <= TUNING.turn_speed for turn in turns)
+    bearing, distance = nav.target()
+    assert abs(bearing) <= TUNING.align_tol
+    assert distance == pytest.approx(3.0)
+    assert nav.path == 0.0
+
+
+def test_find_stands_still_when_already_facing_the_target():
+    nav = control.Navigator(TUNING, 0.0, approach=False)
+    now, look = standing_look(nav)
+    nav.seen(look, bearing=-0.1, distance=0.4, now=now)  # closer than stop_dist: still no step
+    assert face(nav, now) == []
+    assert nav.pose == control.Pose()
+
+
+def test_find_searches_until_the_target_comes_into_view():
+    nav = control.Navigator(TUNING, 0.0, approach=False)
+    now, look = standing_look(nav)
+    nav.missed(look, now)
+    now, command, _ = run_ticks(nav, now, now + TUNING.search_turn_time + DT)
+    assert nav.pose.yaw == pytest.approx(TUNING.turn_speed * TUNING.search_turn_time, abs=0.03)
+    now, look = standing_look(nav, now)
+    nav.seen(look, bearing=-0.4, distance=None, now=now)
+    turns = face(nav, now)
+    assert turns and all(turn < 0.0 for turn in turns)
+    assert nav.target()[1] is None  # no depth: found, distance unknown
+    assert nav.path == 0.0
+
+
+def test_find_reports_not_found_after_a_whole_search():
+    nav = control.Navigator(TUNING, 0.0, approach=False)
+    now = 0.0
+    with pytest.raises(control.NotFound):
+        for _ in range(TUNING.max_search):
+            now, look = standing_look(nav, now)
+            nav.missed(look, now)
+            now, _, _ = run_ticks(nav, now, now + TUNING.search_turn_time + DT)
+    assert nav.path == 0.0
+
+
 def test_gives_up_when_the_robot_does_not_walk():
     nav, now = pursuing(0.0, 1.12)  # the logged run: the gait stepped in place
     now, look = walk_until_standing_look(nav, now)

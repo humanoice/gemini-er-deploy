@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Decision logic of the look-while-walking loop, kept free of ROS for unit tests.
 
-A Gemini answer takes seconds, so the robot keeps walking on the newest one.
+An Astra answer takes seconds, so the robot keeps walking on the newest one.
 Each answer is tied to the dead-reckoned pose at the moment its photo was taken,
 which turns "the chair was 20 deg left of where I stood then" into a bearing and
 distance from where the robot is now.
@@ -40,6 +40,10 @@ HELP_WORDS = ('help', '?')
 
 class GaveUp(Exception):
     """The target cannot be reached: not found, path blocked, or a run limit hit."""
+
+
+class NotFound(GaveUp):
+    """A whole search went by without the target in view."""
 
 
 @dataclass(frozen=True)
@@ -102,6 +106,11 @@ def locate(pose, point):
     return _wrap(math.atan2(dy, dx) - pose.yaw), math.hypot(dx, dy)
 
 
+def turn_rate(bearing, tuning):
+    """angular_z toward bearing: k_turn * bearing, capped at turn_speed."""
+    return min(max(tuning.k_turn * bearing, -tuning.turn_speed), tuning.turn_speed)
+
+
 def pursue(bearing, distance, tuning):
     """Velocity toward a target at bearing (rad, + = left) and distance (m, None = unknown).
 
@@ -111,7 +120,7 @@ def pursue(bearing, distance, tuning):
     LOOK that confirms it usually passes.
     """
     t = tuning
-    angular_z = min(max(t.k_turn * bearing, -t.turn_speed), t.turn_speed)
+    angular_z = turn_rate(bearing, t)
     bearing_text = f'bearing {math.degrees(bearing):+.1f} deg'
     if distance is not None and distance <= t.stop_dist:
         if abs(bearing) <= t.align_tol / 2:
@@ -160,10 +169,10 @@ class _Fix:
 
 
 class Navigator:
-    """Walks toward the newest Gemini fix and decides when to stop and look.
+    """Walks toward the newest Astra fix and decides when to stop and look.
 
     The node calls tick() at its publish rate and publishes the returned command.
-    When the command carries a Look, the node photographs, asks Gemini and
+    When the command carries a Look, the node photographs, asks Astra and
     reports back with seen(), missed() or failed(). At most one LOOK is in flight.
 
     STAND   zero; after settle_time, a standing LOOK, whose answer decides:
@@ -178,10 +187,15 @@ class Navigator:
             STAND when dead reckoning says arrived, the fix is older than
             max_blind_time or max_blind_dist, the path is blocked, or stop().
     SEARCH  rotate left for search_turn_time, then STAND.
+
+    With approach=False the robot only finds the target: STAND and SEARCH are
+    the same, but a sighting makes PURSUE turn on the spot to face the fix by
+    dead reckoning and then finish. It never walks.
     """
 
-    def __init__(self, tuning, now, log=None):
+    def __init__(self, tuning, now, log=None, approach=True):
         self.t = tuning
+        self.approach = approach
         self.mode = STAND
         self.pose = Pose()
         self.path = 0.0
@@ -243,6 +257,12 @@ class Navigator:
         if self.path - fix.path > t.max_blind_dist:
             return self._stand(now, f'walked {self.path - fix.path:.2f} m since the newest fix')
         bearing, distance = self.target()
+        if not self.approach:
+            if abs(bearing) <= t.align_tol:
+                self.mode = DONE
+                self._log(f'DONE: facing the target, bearing {math.degrees(bearing):+.1f} deg')
+                return Command(done=True)
+            return Command(angular_z=turn_rate(bearing, t))
         step = pursue(bearing, distance, t)
         if step.action == DONE:
             return self._stand(now, f'reached by dead reckoning ({step.reason}), confirming')
@@ -305,6 +325,10 @@ class Navigator:
             return
         if self.mode != STAND:
             return
+        if not self.approach:
+            self.mode = PURSUE  # _decide only turns to face the fix
+            self._log(f'FOUND: bearing {math.degrees(bearing):+.1f} deg, turning to face it')
+            return
         bearing, distance = self.target()
         confirmed = look.standing or self._near(look)
         if not confirmed and (self._blocked or arrived(bearing, distance, self.t)):
@@ -361,7 +385,7 @@ class Navigator:
             return  # keep going on the newest fix until max_blind_time / max_blind_dist
         self._misses += 1
         if self._misses >= self.t.max_search:
-            raise GaveUp(f'target not found after {self._misses} standing looks')
+            raise NotFound(f'target not found after {self._misses} standing looks')
         self._fix = None
         self._anchor = None  # the next sighting may be another object
         self._stalls = 0
@@ -371,7 +395,7 @@ class Navigator:
         self._log(f'SEARCH: target not in view ({self._misses}/{self.t.max_search})')
 
     def failed(self, look):
-        """A LOOK got no answer (Gemini error); the next tick asks again."""
+        """A LOOK got no answer (Astra error); the next tick asks again."""
         self._looking = False
 
 

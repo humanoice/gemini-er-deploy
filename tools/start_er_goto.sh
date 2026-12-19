@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Start the RealSense RGB-D camera for er_goto (once) and walk the robot to typed targets.
+# Start the RealSense RGB-D camera for er_goto (once), then talk to Noina (--voice) or type targets.
 
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -20,32 +20,33 @@ print_error() {
 }
 
 show_usage() {
-    echo "Usage: $0 [--dry-run] [--debug-images] [--restart-camera] [FIRST COMMAND...]"
+    echo "Usage: $0 [--voice] [--dry-run] [--debug-images] [--restart-camera] [FIRST COMMAND...]"
     echo
     echo "Opens an er_goto> prompt: type where to go, e.g. \"go to the black chair\", and the robot"
-    echo "walks there using Gemini Robotics-ER and the RealSense camera. Type the next target"
+    echo "walks there using GPT-6.3 Astra and the RealSense camera. Type the next target"
     echo "whenever you like; a command typed while walking replaces the current target."
     echo "\"stop\" halts the robot, \"quit\" or Ctrl+D exits, Ctrl+C stops the robot and exits."
     echo
-    echo "Run tools/start_robot.sh (default policy) first; after this script starts,"
+    echo "Run tools/start_robot.sh (RPO BeyondMimic) first; after this script starts,"
     echo "press Y on the gamepad to hand control to /cmd_vel."
     echo
+    echo "  --voice           talk to Noina instead: GPT-Live with reSpeaker audio and RealSense video"
     echo "  --dry-run         publish to /cmd_vel_test instead of /cmd_vel (robot not needed)"
-    echo "  --debug-images    save each LOOK frame with the Gemini point to ~/er_goto_debug"
+    echo "  --debug-images    save each LOOK frame with the Astra point to ~/er_goto_debug"
     echo "  --restart-camera  restart the er_camera_session camera before running"
     echo
     echo "Example: $0"
     echo "Example: $0 --dry-run walk to the red chair   # runs this first, then prompts"
 }
 
-wait_for_node() {
-    local node_pattern=$1
-    local timeout_seconds=$2
-    local attempts=$((timeout_seconds * 2))
+# wait_until SECONDS COMMAND...: retry COMMAND every 0.5 s until it succeeds or time runs out.
+wait_until() {
+    local attempts=$(($1 * 2))
     local i
+    shift
 
     for ((i = 0; i < attempts; ++i)); do
-        if ros2 node list 2>/dev/null | grep -qE "$node_pattern"; then
+        if "$@"; then
             return 0
         fi
         sleep 0.5
@@ -53,19 +54,12 @@ wait_for_node() {
     return 1
 }
 
-wait_for_topic() {
-    local topic=$1
-    local timeout_seconds=$2
-    local attempts=$((timeout_seconds * 2))
-    local i
+node_running() {
+    ros2 node list 2>/dev/null | grep -qE "$1"
+}
 
-    for ((i = 0; i < attempts; ++i)); do
-        if ros2 topic list 2>/dev/null | grep -Fxq "$topic"; then
-            return 0
-        fi
-        sleep 0.5
-    done
-    return 1
+topic_exists() {
+    ros2 topic list 2>/dev/null | grep -Fxq "$1"
 }
 
 verify_topic_stream() {
@@ -75,7 +69,7 @@ verify_topic_stream() {
     local hz_line
     local hz_output
 
-    if ! wait_for_topic "$topic" 15; then
+    if ! wait_until 15 topic_exists "$topic"; then
         print_error "$label topic missing: $topic"
         print_info "Check the camera log: screen -r $CAMERA_SESSION"
         return 1
@@ -104,6 +98,7 @@ session_running() {
     screen -ls 2>/dev/null | grep -q "[0-9]\.$1[[:space:]]"
 }
 
+VOICE=false
 DRY_RUN=false
 DEBUG_IMAGES=false
 RESTART_CAMERA=0
@@ -111,6 +106,10 @@ TARGET_WORDS=()
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --voice)
+            VOICE=true
+            shift
+            ;;
         --dry-run)
             DRY_RUN=true
             shift
@@ -157,14 +156,28 @@ if [ ! -f "$FASTRTPS_DEFAULT_PROFILES_FILE" ]; then
     exit 1
 fi
 
-# GEMINI_API_KEY from .env (see .env.example)
+# OPENAI_API_KEY from .env (see .env.example)
 if [ -f .env ]; then
     set -a
     source .env
     set +a
 fi
-if [ -z "${GEMINI_API_KEY:-}" ]; then
-    print_error "GEMINI_API_KEY is not set. Copy .env.example to .env and fill it in."
+if [ -z "${OPENAI_API_KEY:-}" ]; then
+    print_error "OPENAI_API_KEY is not set. Copy .env.example to .env and fill it in."
+    exit 1
+fi
+
+if [ "$VOICE" = true ]; then
+    if [ "${#TARGET_WORDS[@]}" -gt 0 ]; then
+        print_error "Start voice mode without a first target, then speak your command."
+        exit 1
+    fi
+    if ! python3 -c "import sounddevice, aiortc, av; from openai.resources.live import AsyncLive; av.Codec('libx264', 'w')"; then
+        print_error "Install voice dependencies with python3 -m pip install --user -r er_goto/requirements-voice.txt"
+        exit 1
+    fi
+elif ! python3 -c "from openai import OpenAI" &>/dev/null; then
+    print_error "Install the OpenAI SDK: python3 -m pip install --user 'openai>=2'"
     exit 1
 fi
 
@@ -177,10 +190,6 @@ for cmd in colcon ros2 screen; do
         exit 1
     fi
 done
-if ! python3 -c "import google.genai" &>/dev/null; then
-    print_error "google-genai is not installed: pip3 install google-genai"
-    exit 1
-fi
 
 print_info "Building er_goto..."
 COLCON_BASE_PATHS=(er_goto)
@@ -230,7 +239,7 @@ else
     mkdir -p "$(dirname "$CAMERA_LOG")"
     screen -dmS "$CAMERA_SESSION" bash -c "source install/setup.bash; export RMW_IMPLEMENTATION='$RMW_IMPLEMENTATION'; export RMW_FASTRTPS_USE_QOS_FROM_XML='$RMW_FASTRTPS_USE_QOS_FROM_XML'; export FASTRTPS_DEFAULT_PROFILES_FILE='$FASTRTPS_DEFAULT_PROFILES_FILE'; ros2 launch realsense2_camera rs_launch.py config_file:='$CAMERA_CONFIG' 2>&1 | tee '$CAMERA_LOG'; exec bash"
 
-    if ! wait_for_node "^/camera/camera$" 15; then
+    if ! wait_until 15 node_running "^/camera/camera$"; then
         print_error "RealSense did not start. Startup output: $CAMERA_LOG"
         print_info "Inspect: screen -r $CAMERA_SESSION"
         print_info "After fixing the error, retry with --restart-camera."
@@ -244,7 +253,7 @@ verify_topic_stream "$DEPTH_TOPIC" "Aligned depth" || exit 1
 if [ "$DRY_RUN" = true ]; then
     print_info "Dry run: commands go to /cmd_vel_test; the robot is not moved."
 else
-    if ! ros2 node list 2>/dev/null | grep -q "inference_node"; then
+    if ! node_running inference_node; then
         print_error "inference_node is not running. Start it first: ./tools/start_robot.sh"
         exit 1
     fi
@@ -259,6 +268,7 @@ print_info "Camera keeps running after exit; stop it with: screen -S $CAMERA_SES
 # The first command goes in as plain arguments; -p would parse it as YAML.
 ros2 run er_goto er_goto_node "${TARGET_WORDS[@]}" --ros-args \
     --params-file "$(pwd)/er_goto/config/params.yaml" \
+    -p "voice:=$VOICE" \
     -p interactive:=true \
     -p "dry_run:=$DRY_RUN" \
     -p "save_debug_images:=$DEBUG_IMAGES"

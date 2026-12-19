@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""ROS 2 node: walk the robot to an object that Gemini Robotics-ER points at.
+"""ROS 2 node: walk the robot to an object that GPT-6.3 Astra points at.
 
-Look while walking: Gemini answers "where is the target in this image" on a
+Look while walking: Astra answers "where is the target in this image" on a
 background thread while the control loop keeps publishing at publish_rate,
 steering toward the newest answer by dead reckoning (control.Navigator). The
 robot stops only to confirm arrival, when the newest answer is too old, when the
@@ -11,6 +11,9 @@ stalled control loop.
 
 With interactive:=true the node reads commands from the terminal instead of
 exiting on arrival; a command typed during a walk replaces the current target.
+
+Voice mode adds two things that never walk: find() turns on the spot until the
+target is in view, and ask() answers a question about the newest camera picture.
 """
 
 import math
@@ -34,9 +37,11 @@ from rclpy.utilities import remove_ros_args
 from sensor_msgs.msg import CameraInfo, Image
 
 from er_goto import control, geometry
-from er_goto.gemini_client import GeminiError, GeminiPointer, ResponseParseError, point_to_pixel
+from er_goto.commands import Command, NewCommand, command_loop
+from er_goto.vision_client import (DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, DEFAULT_SERVICE_TIER,
+                                   ResponseParseError, VisionError, VisionPointer, point_to_pixel)
 
-# clip_cmd of the rpo default policy (src/inference/robots/rpo/configs/default.yaml).
+# clip_cmd in src/inference/robots/rpo/configs/beyondmimic.yaml.
 POLICY_MAX_LINEAR_X = 0.6
 POLICY_MAX_ANGULAR_Z = 0.8
 
@@ -44,10 +49,15 @@ EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_STOPPED = 130
 
+ASK_MAX_FRAME_AGE = 2.0  # s, a question is answered only from a picture this recent
+STARTUP_FRAME_AGE = 2.0  # s, a drive starts only once every camera topic is this recent
+CAMERA_TOPICS = {'rgb': 'color_topic', 'depth': 'depth_topic', 'info': 'camera_info_topic'}
+
 PARAMETERS = {
     # Runtime flags
     'target': '',
     'interactive': False,
+    'voice': False,
     'dry_run': False,
     'save_debug_images': False,
     'debug_dir': '~/er_goto_debug',
@@ -57,13 +67,16 @@ PARAMETERS = {
     'camera_info_topic': '/camera/camera/color/camera_info',
     'cmd_vel_topic': '/cmd_vel',
     'dry_run_topic': '/cmd_vel_test',
-    # Gemini
-    'model': 'gemini-robotics-er-2-preview',
-    'thinking_level': 'low',
-    'gemini_timeout': 15.0,
-    'gemini_retries': 1,
+    # Astra
+    'model': DEFAULT_MODEL,
+    'reasoning_effort': DEFAULT_REASONING_EFFORT,
+    'service_tier': DEFAULT_SERVICE_TIER,
+    'vision_timeout': 15.0,
+    'vision_retries': 1,
     'max_api_errors': 3,
     'jpeg_quality': 90,
+    # Send the RGB stream to GPT-Live in voice mode.
+    'continuous_vision': True,
     # Control
     'stop_dist': 0.5,
     'arrive_tol': 0.1,
@@ -102,14 +115,6 @@ class StopRequested(BaseException):
     """Raised from the signal handler; BaseException so library code cannot swallow it."""
 
 
-class NewCommand(Exception):
-    """A command was typed while walking; it replaces the current target."""
-
-    def __init__(self, line):
-        super().__init__(line)
-        self.line = line
-
-
 @dataclass
 class Frame:
     msg: object
@@ -126,7 +131,7 @@ class LookResult:
 
 
 class Background:
-    """fn(*args) on a daemon thread, so that exiting never waits for a Gemini call."""
+    """fn(*args) on a daemon thread, so that exiting never waits for an Astra call."""
 
     def __init__(self, fn, *args):
         self._done = threading.Event()
@@ -161,7 +166,6 @@ class ErGotoNode(Node):
         self._validate_parameters()
 
         p = self.p
-        self.commands = queue.Queue()  # prompt lines, interactive mode
         self._told_operator = False
         self.tuning = control.Tuning(
             stop_dist=p['stop_dist'], arrive_tol=p['arrive_tol'], align_tol=p['align_tol'],
@@ -193,9 +197,9 @@ class ErGotoNode(Node):
         self.create_subscription(CameraInfo, p['camera_info_topic'],
                                  lambda m: self._store('info', m), qos_profile_sensor_data)
 
-        self.gemini = GeminiPointer(
-            model=p['model'], thinking_level=p['thinking_level'],
-            timeout=p['gemini_timeout'], retries=p['gemini_retries'])
+        self.pointer = VisionPointer(
+            model=p['model'], reasoning_effort=p['reasoning_effort'], service_tier=p['service_tier'],
+            timeout=p['vision_timeout'], retries=p['vision_retries'])
 
         self._watchdog_stop = threading.Event()
         self._watchdog = threading.Thread(target=self._watchdog_loop, daemon=True)
@@ -206,7 +210,7 @@ class ErGotoNode(Node):
     def _validate_parameters(self):
         p = self.p
         errors = []
-        if not p['interactive'] and not control.extract_target(p['target']):
+        if not (p['interactive'] or p['voice']) and not control.extract_target(p['target']):
             errors.append('target is empty (e.g. target:=chair)')
         if not 0.0 < p['max_linear_x'] <= POLICY_MAX_LINEAR_X:
             errors.append(f'max_linear_x must be in (0, {POLICY_MAX_LINEAR_X}]')
@@ -220,7 +224,7 @@ class ErGotoNode(Node):
             errors.append('turn_speed must be in (0, max_angular_z]')
         for name in ('stop_dist', 'align_tol', 'k_turn', 'slow_dist', 'search_turn_time',
                      'max_blind_time', 'max_blind_dist', 'max_run_time', 'max_frame_age',
-                     'watchdog_timeout', 'gemini_timeout', 'publish_rate', 'startup_timeout',
+                     'watchdog_timeout', 'vision_timeout', 'publish_rate', 'startup_timeout',
                      'depth_scale'):
             if not p[name] > 0.0:
                 errors.append(f'{name} must be > 0')
@@ -229,8 +233,9 @@ class ErGotoNode(Node):
                 errors.append(f'{name} must be >= 0')
         if not 0.0 <= p['min_progress'] <= 1.0:
             errors.append('min_progress must be in [0, 1]')
-        if p['max_stalls'] < 0:
-            errors.append('max_stalls must be >= 0')
+        for name in ('vision_retries', 'max_stalls'):
+            if p[name] < 0:
+                errors.append(f'{name} must be >= 0')
         if p['turn_in_place_angle'] < p['align_tol']:
             errors.append('turn_in_place_angle must be >= align_tol')
         if p['publish_rate'] > 0.0 and 2.0 / p['publish_rate'] >= p['watchdog_timeout']:
@@ -250,6 +255,13 @@ class ErGotoNode(Node):
     def _frame(self, key):
         with self._state_lock:
             return self._frames.get(key)
+
+    def _fresh(self, key, max_age):
+        """The newest frame of key if it arrived within max_age s, else None."""
+        frame = self._frame(key)
+        if frame is not None and time.monotonic() - frame.received <= max_age:
+            return frame
+        return None
 
     # ------------------------------------------------------------- publishing
 
@@ -317,12 +329,11 @@ class ErGotoNode(Node):
 
         The obstacle check is off when obstacle_dist is 0.
         """
-        now = time.monotonic()
-        depth, rgb = self._frame('depth'), self._frame('rgb')
         max_age = self.p['max_frame_age']
-        if depth is None or now - depth.received > max_age:
+        depth = self._fresh('depth', max_age)
+        if depth is None:
             return f'depth frames older than {max_age:.1f} s'
-        if rgb is None or now - rgb.received > max_age:
+        if self._fresh('rgb', max_age) is None:
             return f'RGB frames older than {max_age:.1f} s'
         if self.p['obstacle_dist'] > 0.0:
             blocked, nearest = self._obstacle(depth.msg)
@@ -347,31 +358,31 @@ class ErGotoNode(Node):
                                         msg.is_bigendian, msg.data)
         return geometry.depth_to_meters(depth, self.p['depth_scale'])
 
-    def wait_for_camera(self, max_age=2.0):
-        """Wait until colour, depth and camera_info have all arrived within max_age s."""
+    def _wait_until(self, ready, check_command):
+        """Poll ready() until it is true or startup_timeout passes; returns whether it did."""
         deadline = time.monotonic() + self.p['startup_timeout']
-        topics = {'rgb': 'color_topic', 'depth': 'depth_topic', 'info': 'camera_info_topic'}
+        while time.monotonic() < deadline:
+            check_command()
+            if ready():
+                return True
+            time.sleep(0.1)
+        return False
 
+    def wait_for_camera(self, check_command):
+        """Wait until colour, depth and camera_info have all arrived recently."""
         def fresh(key):
-            frame = self._frame(key)
-            return frame is not None and time.monotonic() - frame.received <= max_age
+            return self._fresh(key, STARTUP_FRAME_AGE) is not None
 
-        while time.monotonic() < deadline:
-            if all(fresh(k) for k in topics):
-                return
-            time.sleep(0.1)
-        missing = [self.p[t] for k, t in topics.items() if not fresh(k)]
-        raise RuntimeError(f'no data on {", ".join(missing)}; is the camera running?')
+        if not self._wait_until(lambda: all(map(fresh, CAMERA_TOPICS)), check_command):
+            missing = [self.p[topic] for key, topic in CAMERA_TOPICS.items() if not fresh(key)]
+            raise RuntimeError(f'no data on {", ".join(missing)}; is the camera running?')
 
-    def wait_for_robot(self):
+    def wait_for_robot(self, check_command):
         """Check that something (inference_node) subscribes to /cmd_vel."""
-        deadline = time.monotonic() + self.p['startup_timeout']
-        while time.monotonic() < deadline:
-            if self.count_subscribers(self.cmd_topic) > 0:
-                return
-            time.sleep(0.1)
-        raise RuntimeError(f'nothing subscribes to {self.cmd_topic}; '
-                           'start tools/start_robot.sh first')
+        if not self._wait_until(lambda: self.count_subscribers(self.cmd_topic) > 0,
+                                check_command):
+            raise RuntimeError(f'nothing subscribes to {self.cmd_topic}; '
+                               'start tools/start_robot.sh first')
 
     def _frames_for(self, look):
         """RGB, depth and camera_info for a LOOK, or None until suitable frames arrive.
@@ -387,30 +398,72 @@ class ErGotoNode(Node):
             return None
         return rgb.msg, depth.msg, info.msg
 
-    def _look(self, target, debug_dir, iteration, standing, rgb_msg, depth_msg, info):
-        """Ask Gemini where target is in these frames; runs on a Background thread.
-
-        Returns a LookResult, or None if the target is not visible or the answer
-        could not be parsed. Raises GeminiError (transient) or GeminiFatalError.
-        """
-        name = f'LOOK {iteration} ({"standing" if standing else "moving"})'
+    @staticmethod
+    def _bgr(rgb_msg):
         rgb = geometry.image_to_array(rgb_msg.encoding, rgb_msg.height, rgb_msg.width,
                                       rgb_msg.step, rgb_msg.is_bigendian, rgb_msg.data)
-        bgr = geometry.to_bgr(rgb, rgb_msg.encoding)
+        return geometry.to_bgr(rgb, rgb_msg.encoding)
+
+    def _jpeg(self, rgb_msg):
+        """(BGR array, JPEG bytes) of a colour message."""
+        bgr = self._bgr(rgb_msg)
         ok, jpeg = cv2.imencode('.jpg', bgr, [cv2.IMWRITE_JPEG_QUALITY, self.p['jpeg_quality']])
         if not ok:
             raise RuntimeError('JPEG encoding failed')
+        return bgr, jpeg.tobytes()
+
+    def video_frame(self):
+        """Latest fresh image for WebRTC, with its monotonic arrival time."""
+        rgb = self._frame('rgb')
+        if rgb is None:
+            return None
+        now = time.monotonic()
+        stamp = rgb.msg.header.stamp
+        captured = rgb.received
+        if stamp.sec or stamp.nanosec:
+            # Translate the camera's ROS timestamp to our monotonic clock.
+            delay = (self.get_clock().now().nanoseconds - stamp.sec * 10**9 - stamp.nanosec) / 1e9
+            captured = min(captured, now - delay)
+        if now - captured > self.p['max_frame_age']:
+            return None
+        # Use the stable arrival timestamp for deduplication and RTP timing.
+        return rgb.received, self._bgr(rgb.msg)
+
+    def ask(self, question):
+        """Astra's short answer to a question about the newest camera picture.
+
+        Never moves the robot and may run on any thread, also during a walk.
+        Raises when there is no recent picture or Astra fails.
+        """
+        rgb = self._fresh('rgb', ASK_MAX_FRAME_AGE)
+        if rgb is None:
+            raise RuntimeError(f'no camera picture in the last {ASK_MAX_FRAME_AGE:.0f} s')
+        _, jpeg = self._jpeg(rgb.msg)
+        started = time.monotonic()
+        answer = self.pointer.ask(jpeg, question)
+        self.get_logger().info(f'ASK "{question}": "{answer}", '
+                               f'latency {time.monotonic() - started:.1f} s')
+        return answer
+
+    def _look(self, target, debug_dir, iteration, standing, rgb_msg, depth_msg, info):
+        """Ask Astra where target is in these frames; runs on a Background thread.
+
+        Returns a LookResult, or None if the target is not visible or the answer
+        could not be parsed. Raises VisionError (transient) or VisionFatalError.
+        """
+        name = f'LOOK {iteration} ({"standing" if standing else "moving"})'
+        bgr, jpeg = self._jpeg(rgb_msg)
 
         started = time.monotonic()
         try:
-            points, text = self.gemini.point(jpeg.tobytes(), target)
+            points, text = self.pointer.point(jpeg, target)
         except ResponseParseError as exc:
             latency = time.monotonic() - started
             self.get_logger().warning(f'{name}: unusable answer ({exc}), latency {latency:.1f} s')
             self._save_debug(debug_dir, target, iteration, bgr, None, f'unparseable: {exc}')
             return None
         latency = time.monotonic() - started
-        self.get_logger().debug(f'Gemini answer: {text}')
+        self.get_logger().debug(f'Astra answer: {text}')
 
         if not points:
             self.get_logger().info(f'{name}: "{target}" not visible, '
@@ -459,18 +512,55 @@ class ErGotoNode(Node):
     # -------------------------------------------------------------- main loop
 
     def run(self, target, poll_command=lambda: None):
-        """Walk to target until it is reached or a limit is hit. Returns an exit code.
+        """Walk to target until it is reached or a limit is hit: 'arrived' or 'failed'.
 
         poll_command() is called every tick and returns a newly typed command or
         None; a command ends the walk with NewCommand.
         """
         log = self.get_logger()
+        try:
+            self._drive(target, poll_command, approach=True)
+        except control.GaveUp as exc:
+            log.error(f'Gave up: {exc}')
+            return 'failed'
+        log.info(f'Arrived at "{target}"')
+        return 'arrived'
+
+    def find(self, target, poll_command):
+        """Turn on the spot until target is in view, then face it. Never walks.
+
+        Returns the outcome to report: 'found' (with the distance when depth is
+        valid), 'not found' after a whole search, or 'failed'. poll_command() ends
+        the search with NewCommand, as in run().
+        """
+        log = self.get_logger()
+        try:
+            distance = self._drive(target, poll_command, approach=False)
+        except control.NotFound as exc:
+            log.info(f'"{target}" is not in view anywhere around: {exc}')
+            return 'not found'
+        except control.GaveUp as exc:
+            log.error(f'Gave up: {exc}')
+            return 'failed'
+        log.info(f'Found "{target}" and facing it')
+        return 'found' if distance is None else f'found, {distance:.1f} m away'
+
+    def _drive(self, target, poll_command, approach):
+        """The control loop of run() and find(). Returns the target's distance (m, None =
+        unknown) once done; raises GaveUp."""
+        log = self.get_logger()
         p = self.p
-        log.info(f'Target: "{target}"; publishing to {self.cmd_topic}'
-                 f'{" (dry run)" if p["dry_run"] else ""}')
-        self.wait_for_camera()
+        log.info(f'{"Target" if approach else "Looking around for"}: "{target}"; '
+                 f'publishing to {self.cmd_topic}{" (dry run)" if p["dry_run"] else ""}')
+
+        def check_command():
+            command = poll_command()
+            if command is not None:
+                raise NewCommand(command)
+
+        self.wait_for_camera(check_command=check_command)
         if not p['dry_run']:
-            self.wait_for_robot()
+            self.wait_for_robot(check_command)
             if not self._told_operator:
                 self._told_operator = True
                 log.info('The robot moves only after Y was pressed on the gamepad. '
@@ -485,9 +575,9 @@ class ErGotoNode(Node):
         deadline = time.monotonic() + p['max_run_time']
         period = 1.0 / p['publish_rate']
         frame_timeout = max(2.0, 4 * p['max_frame_age'])
-        nav = control.Navigator(self.tuning, time.monotonic(), log=log.info)
+        nav = control.Navigator(self.tuning, time.monotonic(), log=log.info, approach=approach)
         wanted = None   # (Look, requested at) waiting for suitable frames
-        running = None  # (Look, iteration, Background) waiting for Gemini
+        running = None  # (Look, iteration, Background) waiting for Astra
         looks = 0
         api_errors = 0
         with self._state_lock:
@@ -498,9 +588,7 @@ class ErGotoNode(Node):
                 now = time.monotonic()
                 if now > deadline:
                     raise control.GaveUp(f'max_run_time {p["max_run_time"]:.0f} s reached')
-                line = poll_command()
-                if line is not None:
-                    raise NewCommand(line)
+                check_command()
                 if self._watchdog_fired():
                     nav.stop(now, 'watchdog fired')
 
@@ -509,12 +597,12 @@ class ErGotoNode(Node):
                     running = None
                     try:
                         found = task.result()
-                    except GeminiError as exc:
+                    except VisionError as exc:
                         api_errors += 1
                         log.error(f'LOOK {iteration}: {exc} '
                                   f'({api_errors}/{p["max_api_errors"]})')
                         if api_errors >= p['max_api_errors']:
-                            raise control.GaveUp('too many consecutive Gemini errors') from exc
+                            raise control.GaveUp('too many consecutive Astra errors') from exc
                         nav.failed(look)
                     else:
                         api_errors = 0
@@ -525,8 +613,7 @@ class ErGotoNode(Node):
 
                 command = nav.tick(now, self._walk_abort_reason)
                 if command.done:
-                    log.info(f'Arrived at "{target}"')
-                    return EXIT_OK
+                    return nav.target()[1]
                 if command.look is not None:
                     wanted = (command.look, now)
                 if wanted is not None:
@@ -544,9 +631,6 @@ class ErGotoNode(Node):
 
                 self._send(command.linear_x, command.angular_z)
                 time.sleep(max(period - (time.monotonic() - now), 0.0))
-        except control.GaveUp as exc:
-            log.error(f'Gave up: {exc}')
-            return EXIT_FAILED
         finally:
             with self._state_lock:
                 self._loop_active = False
@@ -569,45 +653,20 @@ def _read_commands(commands):
 
 
 def repl(node, first_line=''):
-    """Walk to each typed target until "quit". Returns an exit code."""
-    log = node.get_logger()
-    log.info(HELP)
-    threading.Thread(target=_read_commands, args=(node.commands,), daemon=True).start()
+    """Walk to each typed target until "quit"."""
+    node.get_logger().info(HELP)
+    lines = queue.Queue()
+    threading.Thread(target=_read_commands, args=(lines,), daemon=True).start()
 
-    def poll_command():
+    def get_command(timeout=0):
         try:
-            return node.commands.get_nowait()
+            line = lines.get(timeout=timeout)
         except queue.Empty:
             return None
+        return Command(*control.parse_command(line))
 
-    pending = first_line.strip() or None
-    while True:
-        line, pending = pending, None
-        while line is None:  # with a timeout, so that a signal is handled promptly
-            try:
-                line = node.commands.get(timeout=0.5)
-            except queue.Empty:
-                pass
-        action, target = control.parse_command(line)
-        if action == 'quit':
-            return EXIT_OK
-        if action == 'help':
-            log.info(HELP)
-        elif action == 'stop':
-            node.publish_zero()
-            log.info('Stopped. Waiting for the next command')
-        elif action == 'go':
-            try:
-                node.run(target, poll_command)
-            except NewCommand as exc:
-                log.info(f'Leaving "{target}" for: {exc.line}')
-                pending = exc.line
-            except Exception as exc:  # GeminiFatalError, camera loss, ...
-                log.error(f'{type(exc).__name__}: {exc}')
-            finally:
-                node.publish_zero(count=10)
-            if pending is None:
-                log.info('Waiting for the next command')
+    first = Command(*control.parse_command(first_line)) if first_line else None
+    command_loop(node, get_command, pending=first, help_text=HELP)
 
 
 def _report(node, message, warning=False):
@@ -636,21 +695,31 @@ def main(args=None):
 
     node = None
     executor = None
+    voice = None
     exit_code = EXIT_FAILED
     try:
         node = ErGotoNode()
         executor = SingleThreadedExecutor()
         executor.add_node(node)
         threading.Thread(target=executor.spin, daemon=True).start()
-        if node.p['interactive']:
+        if node.p['voice']:
+            from er_goto.voice import VoiceSession
+            camera = node.video_frame if node.p['continuous_vision'] else None
+            voice = VoiceSession(node.get_logger(), node.ask, camera)
+            voice.start()
+            command_loop(node, voice.commands.get, voice.commands.report)
+            exit_code = EXIT_OK
+        elif node.p['interactive']:
             # A first command may follow the executable: er_goto_node walk to the chair --ros-args
-            exit_code = repl(node, ' '.join(remove_ros_args(args)[1:]) or node.p['target'])
+            repl(node, ' '.join(remove_ros_args(args)[1:]) or node.p['target'])
+            exit_code = EXIT_OK
         else:
-            exit_code = node.run(control.extract_target(node.p['target']))
+            status = node.run(control.extract_target(node.p['target']))
+            exit_code = EXIT_OK if status == 'arrived' else EXIT_FAILED
     except StopRequested as exc:
         exit_code = EXIT_STOPPED
         _report(node, f'{exc} received, stopping', warning=True)
-    except Exception as exc:  # GeminiFatalError, invalid parameters, camera loss, ...
+    except Exception as exc:  # VisionFatalError, invalid parameters, camera loss, ...
         _report(node, f'{type(exc).__name__}: {exc}')
     finally:
         stopping.set()  # a signal from here on must not interrupt the zero publish
@@ -658,6 +727,8 @@ def main(args=None):
             node.stop_watchdog()
             node.publish_zero(count=10)
             node.get_logger().info(f'Published zero; exiting with code {exit_code}')
+        if voice is not None:
+            voice.close()
         if executor is not None:
             executor.shutdown()
         if node is not None:
